@@ -1,8 +1,9 @@
-use crate::sql_parser::{DropTableStmt, OrderBy};
 use crate::sql_parser::sql_token::{
-    Assignment, BinaryOperator, ColumnDef, CreateTableStmt, DataType, DeleteStmt, Expr, InsertStmt,
-    Keyword, LiteralValue, SelectItem, SelectStmt, Statement, Token, UnaryOperator, UpdateStmt,
+    Assignment, BinaryOperator, ColumnDef, CreateTableStmt, DataType, DeleteStmt, Expr,
+    ForeignKeyDef, InsertStmt, Keyword, LiteralValue, SelectItem, SelectStmt, Statement, Token,
+    UnaryOperator, UpdateStmt,
 };
+use crate::sql_parser::{DropTableStmt, OrderBy};
 
 pub struct Parser {
     tokens: Vec<Token>,
@@ -245,6 +246,7 @@ impl Parser {
             let mut is_primary_key = false;
             let mut is_nullable = true;
             let mut is_unique = false;
+            let mut foreign_key = None;
 
             // Parse optional column constraints in any order
             loop {
@@ -259,6 +261,18 @@ impl Parser {
                     is_nullable = true;
                 } else if self.consume_keyword(Keyword::Unique) {
                     is_unique = true;
+                } else if self.consume_keyword(Keyword::References) {
+                    if foreign_key.is_some() {
+                        return Err("a column may have only one REFERENCES constraint".into());
+                    }
+                    let referenced_table = self.expect_identifier()?;
+                    self.expect_token(Token::LParen)?;
+                    let referenced_column = self.expect_identifier()?;
+                    self.expect_token(Token::RParen)?;
+                    foreign_key = Some(ForeignKeyDef {
+                        table: referenced_table,
+                        column: referenced_column,
+                    });
                 } else {
                     break;
                 }
@@ -270,6 +284,7 @@ impl Parser {
                 is_primary_key,
                 is_nullable,
                 is_unique,
+                foreign_key
             });
 
             if !self.consume_token(&Token::Comma) {

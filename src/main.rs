@@ -108,6 +108,9 @@ fn main() {
             Err(ExecuteError::UniqueViolation) => {
                 println!("Error: UNIQUE constraint failed.");
             }
+            Err(ExecuteError::ForeignKeyViolation(message)) => {
+                println!("Error: {message}");
+            }
         }
     }
 }

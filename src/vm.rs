@@ -7,7 +7,7 @@ use crate::sql_parser::{BinaryOperator, DataType, DropTableStmt, UnaryOperator};
 use crate::sql_parser::{
     CreateTableStmt, DeleteStmt, InsertStmt, SelectStmt, Statement, UpdateStmt,
 };
-use crate::storage::Column;
+use crate::storage::{Column, ForeignKey};
 use crate::storage::TableEntry;
 use crate::storage::ValueType;
 use crate::storage::{Database, Row, TableSchema, Value};
@@ -28,6 +28,7 @@ pub enum ExecuteError {
     NotNullViolation,
     PrimaryKeyMustBeInteger,
     UniqueViolation,
+    ForeignKeyViolation(String)
 }
 
 pub fn execute_statement(
@@ -84,6 +85,30 @@ fn execute_create_table(
             DataType::Bool => ValueType::Bool,
         };
 
+        let foreign_key = if let Some(reference) = &column.foreign_key {
+            let referenced_entry = database
+                .table(&reference.table)
+                .ok_or(ExecuteError::TableNotFound)?;
+            let referenced_index = column_index(&referenced_entry.schema, &reference.column)?;
+            let referenced_column = &referenced_entry.schema.columns[referenced_index];
+
+            if (referenced_column.value_type != value_type) {
+                return Err(ExecuteError::InvalidRow);
+            }
+            if referenced_entry.schema.primary_key_index != Some(referenced_index)
+                && !referenced_column.unique
+            {
+                return Err(ExecuteError::InvalidRow);
+            }
+
+            Some(crate::storage::ForeignKey {
+                table: reference.table.to_ascii_lowercase(),
+                column: reference.column.to_ascii_lowercase(),
+            })
+        } else {
+            None
+        };
+
         schema_columns.push(Column {
             name: column.name.clone(),
             value_type,
@@ -93,6 +118,7 @@ fn execute_create_table(
             },
             nullable: column.is_nullable && !column.is_primary_key,
             unique: column.is_unique || column.is_primary_key,
+            foreign_key,
         });
     }
 
@@ -132,6 +158,7 @@ fn execute_insert(statement: &InsertStmt, mut database: &mut Database) -> Result
     let mut all_rows = read_table_rows(database, &entry)?;
     all_rows.extend(new_rows.iter().cloned());
     validate_table_constraints(&all_rows, &entry.schema)?;
+    validate_foreign_keys(database, &entry.schema, &all_rows)?;
 
     for row in &new_rows {
         insert_row(database, &entry, row)?;
@@ -695,6 +722,129 @@ fn rewrite_table(
 
     Ok(())
 }
+
+fn validate_foreign_keys(
+    database: &mut Database,
+    schema: &TableSchema,
+    rows: &[Row],
+) -> Result<(), ExecuteError> {
+    for (child_column_index, column) in schema.columns.iter().enumerate() {
+        let Some(foreign_key) = &column.foreign_key else {
+            continue;
+        };
+        let referenced_entry = database
+            .table(&foreign_key.table)
+            .ok_or_else(|| {
+                foreign_key_error(
+                    schema,
+                    column,
+                    foreign_key,
+                    "referenced table does not exist",
+                )
+            })?
+            .clone();
+        let referenced_index = column_index(&referenced_entry.schema, &foreign_key.column)
+            .map_err(|_| {
+                foreign_key_error(
+                    schema,
+                    column,
+                    foreign_key,
+                    "referenced table does not exist",
+                )
+            })?;
+        let referenced_rows = read_table_rows(database, &referenced_entry)?;
+
+        for row in rows {
+            let value = &row.values[child_column_index];
+            if value == &Value::Null {
+                continue;
+            }
+            if !referenced_rows
+                .iter()
+                .any(|referenced_row| referenced_row.values[referenced_index] == *value)
+            {
+                return Err(foreign_key_error(
+                    schema,
+                    column,
+                    foreign_key,
+                    &format!("value {value:?} has no matching row"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_no_referenced_values_removed(
+    database: &mut Database,
+    parent_entry: &TableEntry,
+    proposed_parent_rows: &[Row],
+) -> Result<(), ExecuteError> {
+    let old_parent_rows = read_table_rows(database, &parent_entry)?;
+    let parent_name = parent_entry.schema.name.to_ascii_lowercase();
+
+    for dependent_name in database.table_names(){
+        let Some(dependent_entry) = database.table(&dependent_name).cloned() else {
+            continue;
+        };
+
+        for (child_column_index, child_column) in
+            dependent_entry.schema.columns.iter().enumerate(){
+            let Some(foreign_key) = &child_column.foreign_key else {
+                continue;
+            };
+            if !foreign_key.table.eq_ignore_ascii_case(&parent_name) {
+                continue;
+            }
+
+            let parent_column_index = column_index(&parent_entry.schema, &foreign_key.column)?;
+            let removed_values: Vec<Value> = old_parent_rows
+                .iter()
+                .map(|row| row.values[parent_column_index].clone())
+                .filter(|value| {
+                    !proposed_parent_rows.iter().any(|row| row.values[parent_column_index] == *value)
+                })
+                .collect();
+
+            if removed_values.is_empty() {
+                continue;
+            }
+
+            let child_rows = if dependent_entry.schema.name.eq_ignore_ascii_case(&parent_name) {
+                proposed_parent_rows.to_vec()
+            }else{
+                read_table_rows(database, &parent_entry)?
+            };
+
+            if child_rows.iter().any(|row| {
+                let value = &row.values[child_column_index];
+                value != &Value::Null && removed_values.contains(value)
+            }) {
+                return Err(ExecuteError::ForeignKeyViolation(format!(
+                    "foreign key constraint failed: {}.{} still references {}.{}",
+                    dependent_entry.schema.name,
+                    child_column.name,
+                    parent_entry.schema.name,
+                    foreign_key.column
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn foreign_key_error(
+    schema: &TableSchema,
+    column: &Column,
+    foreign_key: &ForeignKey,
+    reason: &str,
+)->ExecuteError{
+    ExecuteError::ForeignKeyViolation(format!(
+        "foreign key constraint failed: {}.{} references {}.{} ({reason})",
+        schema.name, column.name, foreign_key.table, foreign_key.column
+    ))
+}
+
 fn validate_table_constraints(rows: &[Row], schema: &TableSchema) -> Result<(), ExecuteError> {
     let primary_key_index = schema
         .primary_key_index

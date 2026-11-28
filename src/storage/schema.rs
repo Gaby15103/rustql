@@ -20,12 +20,19 @@ pub enum ValueType {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForeignKey {
+    pub table: String,
+    pub column: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Column {
     pub name: String,
     pub value_type: ValueType,
     pub max_length: Option<usize>,
     pub nullable: bool,
     pub unique: bool,
+    pub foreign_key: Option<ForeignKey>,
 }
 
 impl Column {

@@ -115,6 +115,7 @@ impl Lexer {
             "ASC" => Token::Keyword(Keyword::Asc),
             "DESC" => Token::Keyword(Keyword::Desc),
             "UNIQUE" => Token::Keyword(Keyword::Unique),
+            "REFERENCES" => Token::Keyword(Keyword::References),
             _ => Token::Identifier(word),
         }
     }

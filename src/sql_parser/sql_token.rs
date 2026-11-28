@@ -77,7 +77,8 @@ pub enum Keyword {
     By,
     Asc,
     Desc,
-    Unique
+    Unique,
+    References,
 }
 
 #[derive(Debug, PartialEq)]
@@ -127,6 +128,13 @@ pub struct ColumnDef {
     pub is_primary_key: bool,
     pub is_nullable: bool,
     pub is_unique: bool,
+    pub foreign_key: Option<ForeignKeyDef>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct ForeignKeyDef {
+    pub table: String,
+    pub column: String,
 }
 
 #[derive(Debug, PartialEq)]

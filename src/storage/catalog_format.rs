@@ -59,6 +59,14 @@ pub fn encode(catalog: &Catalog) -> Result<[u8; PAGE_SIZE], CatalogFormatError> 
 
             let flags = u8::from(column.nullable) | (u8::from(column.unique) << 1);
             write_u8(&mut bytes, flags)?;
+            match &column.foreign_key {
+                Some(foreign_key) => {
+                    write_u8(&mut bytes, 1)?;
+                    write_string(&mut bytes, &foreign_key.table, "referenced table name")?;
+                    write_string(&mut bytes, &foreign_key.column, "referenced column name")?;
+                }
+                None => write_u8(&mut bytes, 0)?,
+            }
         }
 
         let primary_key = entry
@@ -116,6 +124,14 @@ fn decode_tables(
             let type_id = reader.read_u8()?;
             let max_length = reader.read_u32()? as usize;
             let flags = reader.read_u8()?;
+            let foreign_key = match reader.read_u8()?{
+                0 => None,
+                1 => Some(crate::storage::ForeignKey {
+                    table: reader.read_string("referenced table name")?.to_ascii_lowercase(),
+                    column: reader.read_string("referenced column name")?.to_ascii_lowercase(),
+                }),
+                _ => return Err(CatalogFormatError::new("invalid stored foreign-key flag")),
+            };
 
             if flags & !0b11 != 0 {
                 return Err(CatalogFormatError::new(
@@ -149,6 +165,7 @@ fn decode_tables(
                 },
                 nullable: flags & 0b01 != 0,
                 unique: flags & 0b10 != 0,
+                foreign_key,
             });
         }
 

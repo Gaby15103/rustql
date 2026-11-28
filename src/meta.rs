@@ -18,7 +18,7 @@ pub fn do_meta_command(input: &str, db: &mut Database) -> Result<MetaAction, Met
         ".exit" => {
             db.close();
             Ok(MetaAction::Exit)
-        },
+        }
         ".help" => {
             println!("Meta-commands:");
             println!("  .help             Show this help");
@@ -39,14 +39,12 @@ pub fn do_meta_command(input: &str, db: &mut Database) -> Result<MetaAction, Met
             }
 
             Ok(MetaAction::Continue)
-        },
+        }
         ".schema" => {
             let requested_table = parts.next();
 
             if parts.next().is_some() {
-                return Err(MetaError::InvalidArguments(
-                    "usage: .schema [table]",
-                ));
+                return Err(MetaError::InvalidArguments("usage: .schema [table]"));
             }
 
             if let Some(name) = requested_table {
@@ -91,16 +89,18 @@ fn print_schema(schema: &TableSchema) {
         };
         let not_null = if !column.nullable {
             " NOT NULL"
-        }else{
+        } else {
             " NULL"
         };
-        let unique = if column.unique {
-            " UNIQUE"
-        }else{
-            ""
-        };
+        let unique = if column.unique { " UNIQUE" } else { "" };
+        let foreign_key = column.foreign_key.as_ref().map_or_else(String::new, |key| {
+            format!(" REFERENCES {}({})", key.table, key.column)
+        });
 
-        println!("  {} {}{}{}{}{}", column.name, data_type, primary_key, not_null,unique, comma);
+        println!(
+            "  {} {}{}{}{}{}{}",
+            column.name, data_type, primary_key, not_null, unique, foreign_key, comma
+        );
     }
 
     println!(");");
