@@ -40,6 +40,8 @@ pub enum Token {
     RParen,
     Slash,
 
+    Dot,
+
     /// End of file
     Eof,
 }
@@ -79,9 +81,13 @@ pub enum Keyword {
     Desc,
     Unique,
     References,
+    Inner,
+    Left,
+    Join,
+    On,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 pub enum Statement {
     Select(SelectStmt),
     Insert(InsertStmt),
@@ -91,37 +97,52 @@ pub enum Statement {
     DropTable(DropTableStmt),
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
+pub struct JoinClause {
+    pub join_type: JoinType,
+    pub table: String,
+    pub on: Expr,
+}
+
+#[derive(Debug, PartialEq, Clone)]
+pub enum JoinType {
+    Inner,
+    Left,
+}
+
+#[derive(Debug, PartialEq, Clone)]
 pub struct SelectStmt {
     pub columns: Vec<SelectItem>,
     pub from: String,
+    pub joins: Vec<JoinClause>,
     pub where_clause: Option<Expr>,
     pub limit: Option<usize>,
     pub order_by: Option<OrderBy>,
 }
 
-#[derive(Debug, PartialEq)]
+
+#[derive(Debug, PartialEq, Clone)]
 pub enum SelectItem {
     Wildcard,
     Expr(Expr),
     AliasedExpr { expr: Expr, alias: String },
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 pub struct InsertStmt {
     pub table: String,
     pub columns: Option<Vec<String>>,
     pub values: Vec<Vec<Expr>>,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 pub struct CreateTableStmt {
     pub table: String,
     pub if_not_exists: bool,
     pub columns: Vec<ColumnDef>,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 pub struct ColumnDef {
     pub name: String,
     pub data_type: DataType,
@@ -131,46 +152,50 @@ pub struct ColumnDef {
     pub foreign_key: Option<ForeignKeyDef>,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 pub struct ForeignKeyDef {
     pub table: String,
     pub column: String,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 pub enum DataType {
     Int,
     Text,
     Bool,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 pub struct UpdateStmt {
     pub table: String,
     pub assignments: Vec<Assignment>,
     pub where_clause: Option<Expr>,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 pub struct Assignment {
     pub column: String,
     pub value: Expr,
 }
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 pub struct DeleteStmt {
     pub table: String,
     pub where_clause: Option<Expr>,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 pub struct DropTableStmt {
     pub table: String,
     pub if_exists: bool,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 pub enum Expr {
     Identifier(String),    // e.g., column name `age`
+    QualifiedIdentifier {
+        table: String,
+        column: String,
+    },
     Literal(LiteralValue), // e.g., `42`, `'Alice'`, `true`
 
     // Recursive nodes (must use Box<Expr> for fixed stack size)
@@ -189,7 +214,7 @@ pub enum Expr {
     },
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 pub enum LiteralValue {
     Integer(i64),
     String(String),
@@ -197,7 +222,7 @@ pub enum LiteralValue {
     Null,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 pub enum BinaryOperator {
     Eq,    // =
     NotEq, // != or <>
@@ -213,13 +238,13 @@ pub enum BinaryOperator {
     Slash, // /
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 pub enum UnaryOperator {
     Not,   // NOT
     Minus, // -
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 pub struct OrderBy {
     pub column: String,
     pub descending: bool,

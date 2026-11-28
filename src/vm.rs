@@ -5,7 +5,7 @@ use crate::sql_parser::LiteralValue;
 use crate::sql_parser::SelectItem;
 use crate::sql_parser::{BinaryOperator, DataType, DropTableStmt, UnaryOperator};
 use crate::sql_parser::{
-    CreateTableStmt, DeleteStmt, InsertStmt, SelectStmt, Statement, UpdateStmt,
+    CreateTableStmt, DeleteStmt, InsertStmt, SelectStmt, Statement, UpdateStmt,JoinType
 };
 use crate::storage::{Column, ForeignKey};
 use crate::storage::TableEntry;
@@ -29,6 +29,27 @@ pub enum ExecuteError {
     PrimaryKeyMustBeInteger,
     UniqueViolation,
     ForeignKeyViolation(String)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectedColumn {
+    pub table: String,
+    pub column: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProjectionColumn {
+    Column(usize),
+    Qualified {
+        table: String,
+        column: String,
+    },
+    Wildcard,
+}
+
+#[derive(Clone)]
+struct JoinedRow {
+    tables: Vec<(String, TableSchema, Row)>,
 }
 
 pub fn execute_statement(
@@ -167,60 +188,82 @@ fn execute_insert(statement: &InsertStmt, mut database: &mut Database) -> Result
     Ok(())
 }
 
-fn execute_select(statement: &SelectStmt, database: &mut Database) -> Result<(), ExecuteError> {
-    let entry = database
+fn execute_select(
+    statement: &SelectStmt,
+    database: &mut Database,
+) -> Result<(), ExecuteError> {
+    let base_entry = database
         .table(&statement.from)
         .ok_or(ExecuteError::TableNotFound)?
         .clone();
 
-    let projection = validate_select(statement, &entry.schema)?;
+    let base_rows = read_table_rows(database, &base_entry)?;
 
-    if let Some(order_by) = &statement.order_by {
-        column_index(&entry.schema, &order_by.column)?;
-    }
+    let mut joined_rows: Vec<Vec<(String, TableSchema, Row)>> = base_rows
+        .into_iter()
+        .map(|row| {
+            vec![(
+                base_entry.schema.name.clone(),
+                base_entry.schema.clone(),
+                row,
+            )]
+        })
+        .collect();
 
-    let mut rows = read_table_rows(database, &entry)?;
+    for join in &statement.joins {
+        let join_entry = database
+            .table(&join.table)
+            .ok_or(ExecuteError::TableNotFound)?
+            .clone();
 
-    if let Some(where_clause) = &statement.where_clause {
-        let mut matching_rows = Vec::new();
-        for row in rows {
-            if evaluate_condition(where_clause, &row, &entry.schema)? {
-                matching_rows.push(row);
+        let join_rows = read_table_rows(database, &join_entry)?;
+        let mut next_joined_rows = Vec::new();
+
+        for left_combined in &joined_rows {
+            let mut matched = false;
+
+            for right_row in &join_rows {
+                let mut combined = left_combined.clone();
+                combined.push((
+                    join_entry.schema.name.clone(),
+                    join_entry.schema.clone(),
+                    right_row.clone(),
+                ));
+
+                let matches = match evaluate_join_expression(&join.on, &combined)? {
+                    Value::Bool(value) => value,
+                    Value::Null => false,
+                    _ => false,
+                };
+
+                if matches {
+                    next_joined_rows.push(combined);
+                    matched = true;
+                }
+            }
+
+            if join.join_type == JoinType::Left && !matched {
+                let mut combined = left_combined.clone();
+                combined.push((
+                    join_entry.schema.name.clone(),
+                    join_entry.schema.clone(),
+                    null_row(&join_entry.schema),
+                ));
+                next_joined_rows.push(combined);
             }
         }
-        rows = matching_rows;
+
+        joined_rows = next_joined_rows;
     }
 
-    if let Some(order_by) = &statement.order_by {
-        let index = column_index(&entry.schema, &order_by.column)?;
-        let descending = order_by.descending;
-
-        rows.sort_by(|left, right| {
-            let ordering = compare_for_order(&left.values[index], &right.values[index]);
-            if descending {
-                ordering.reverse()
-            } else {
-                ordering
-            }
-        });
-    }
-
-    if let Some(limit) = statement.limit {
-        rows.truncate(limit);
-    }
-
-    for row in rows {
-        let projected = Row {
-            values: projection
-                .iter()
-                .map(|&index| row.values[index].clone())
-                .collect(),
-        };
+    for combined in joined_rows {
+        let projected = project_joined_row(statement, &combined)?;
         println!("{projected}");
     }
 
     Ok(())
 }
+
 fn execute_update(statement: &UpdateStmt, database: &mut Database) -> Result<(), ExecuteError> {
     let entry = database
         .table(&statement.table)
@@ -423,27 +466,35 @@ fn insert_row(database: &mut Database, entry: &TableEntry, row: &Row) -> Result<
 fn validate_select(
     statement: &SelectStmt,
     schema: &TableSchema,
-) -> Result<Vec<usize>, ExecuteError> {
+) -> Result<Vec<ProjectionColumn>, ExecuteError> {
     let mut projection = Vec::new();
 
     for item in &statement.columns {
         match item {
             SelectItem::Wildcard => {
-                projection.extend(0..schema.columns.len());
+                projection.push(ProjectionColumn::Wildcard);
             }
+
+            SelectItem::Expr(Expr::QualifiedIdentifier { table, column })
+            | SelectItem::AliasedExpr {
+                expr: Expr::QualifiedIdentifier { table, column },
+                ..
+            } => {
+                projection.push(ProjectionColumn::Qualified {
+                    table: table.to_ascii_lowercase(),
+                    column: column.to_ascii_lowercase(),
+                });
+            }
+
             SelectItem::Expr(Expr::Identifier(name))
             | SelectItem::AliasedExpr {
                 expr: Expr::Identifier(name),
                 ..
             } => {
-                let index = schema
-                    .columns
-                    .iter()
-                    .position(|column| column.name == *name)
-                    .ok_or(ExecuteError::ColumnNotFound)?;
-
-                projection.push(index);
+                let index = column_index(schema, name)?;
+                projection.push(ProjectionColumn::Column(index));
             }
+
             _ => return Err(ExecuteError::UnsupportedExpression),
         }
     }
@@ -462,6 +513,15 @@ fn validate_select_expr(expression: &Expr, schema: &TableSchema) -> Result<(), E
                 return Err(ExecuteError::ColumnNotFound);
             }
         }
+        Expr::QualifiedIdentifier { column, .. } => {
+            if !schema
+                .columns
+                .iter()
+                .any(|candidate| candidate.name.eq_ignore_ascii_case(column))
+            {
+                return Err(ExecuteError::ColumnNotFound);
+            }
+        }
         Expr::Literal(_) => {}
         Expr::UnaryOp { expr, .. } => {
             validate_select_expr(expr, schema)?;
@@ -475,6 +535,7 @@ fn validate_select_expr(expression: &Expr, schema: &TableSchema) -> Result<(), E
                 validate_select_expr(argument, schema)?;
             }
         }
+
     }
 
     Ok(())
@@ -556,6 +617,14 @@ fn evaluate_value(
     schema: &TableSchema,
 ) -> Result<Value, ExecuteError> {
     match expression {
+        Expr::QualifiedIdentifier { table, column } => {
+            if !schema.name.eq_ignore_ascii_case(table) {
+                return Err(ExecuteError::TableNotFound);
+            }
+
+            let index = column_index(schema, column)?;
+            Ok(row.values[index].clone())
+        }
         Expr::Literal(LiteralValue::Integer(value)) => Ok(Value::Integer(*value)),
         Expr::Literal(LiteralValue::String(value)) => Ok(Value::Text(value.clone())),
         Expr::Literal(LiteralValue::Boolean(value)) => Ok(Value::Bool(*value)),
@@ -890,4 +959,113 @@ fn validate_table_constraints(rows: &[Row], schema: &TableSchema) -> Result<(), 
     }
 
     Ok(())
+}
+fn null_row(schema: &TableSchema) -> Row {
+    Row {
+        values: vec![Value::Null; schema.columns.len()],
+    }
+}
+fn joined_value(
+    combined: &[ (String, TableSchema, Row) ],
+    table_name: &str,
+    column_name: &str,
+) -> Result<Value, ExecuteError> {
+    for (table, schema, row) in combined {
+        if table.eq_ignore_ascii_case(table_name) {
+            let index = column_index(schema, column_name)?;
+            return Ok(row.values[index].clone());
+        }
+    }
+
+    Err(ExecuteError::TableNotFound)
+}
+fn evaluate_join_expression(
+    expression: &Expr,
+    combined: &[(String, TableSchema, Row)],
+) -> Result<Value, ExecuteError> {
+    match expression {
+        Expr::Literal(LiteralValue::Integer(value)) =>
+            Ok(Value::Integer(*value)),
+
+        Expr::Literal(LiteralValue::String(value)) =>
+            Ok(Value::Text(value.clone())),
+
+        Expr::Literal(LiteralValue::Boolean(value)) =>
+            Ok(Value::Bool(*value)),
+
+        Expr::Literal(LiteralValue::Null) =>
+            Ok(Value::Null),
+
+        Expr::QualifiedIdentifier { table, column } =>
+            joined_value(combined, table, column),
+
+        Expr::BinaryOp { left, op, right } => {
+            let left = evaluate_join_expression(left, combined)?;
+            let right = evaluate_join_expression(right, combined)?;
+
+            match op {
+                BinaryOperator::Eq => Ok(Value::Bool(left == right)),
+                BinaryOperator::NotEq => Ok(Value::Bool(left != right)),
+                _ => Err(ExecuteError::UnsupportedExpression),
+            }
+        }
+
+        _ => Err(ExecuteError::UnsupportedExpression),
+    }
+}
+
+fn project_joined_row(
+    statement: &SelectStmt,
+    combined: &[(String, TableSchema, Row)],
+) -> Result<Row, ExecuteError> {
+    let mut projected_values = Vec::new();
+
+    for item in &statement.columns {
+        match item {
+            SelectItem::Wildcard => {
+                for (_, _, row) in combined {
+                    projected_values.extend(row.values.clone());
+                }
+            }
+
+            SelectItem::Expr(Expr::QualifiedIdentifier { table, column }) |
+            SelectItem::AliasedExpr {
+                expr: Expr::QualifiedIdentifier { table, column },
+                ..
+            } => {
+                projected_values.push(joined_value(combined, table, column)?);
+            }
+
+            SelectItem::Expr(Expr::Identifier(column)) |
+            SelectItem::AliasedExpr {
+                expr: Expr::Identifier(column),
+                ..
+            } => {
+                let mut found = None;
+
+                for (_, _, row) in combined {
+                    if let Some(table) = combined
+                        .iter()
+                        .find(|(_, schema, candidate_row)| {
+                            std::ptr::eq(candidate_row, row)
+                                && column_index(schema, column).is_ok()
+                        })
+                    {
+                        let (_, schema, _) = table;
+                        let index = column_index(schema, column)?;
+                        found = Some(row.values[index].clone());
+                        break;
+                    }
+                }
+
+                projected_values.push(found.ok_or(ExecuteError::ColumnNotFound)?);
+            }
+
+            _ => return Err(ExecuteError::UnsupportedExpression),
+        }
+    }
+
+    Ok(Row {
+        values: projected_values,
+    })
 }

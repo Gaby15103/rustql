@@ -116,6 +116,11 @@ impl Lexer {
             "DESC" => Token::Keyword(Keyword::Desc),
             "UNIQUE" => Token::Keyword(Keyword::Unique),
             "REFERENCES" => Token::Keyword(Keyword::References),
+            "INNER" => Token::Keyword(Keyword::Inner),
+            "LEFT" => Token::Keyword(Keyword::Left),
+            "JOIN" => Token::Keyword(Keyword::Join),
+            "ON" => Token::Keyword(Keyword::On),
+            "." => Token::Dot,
             _ => Token::Identifier(word),
         }
     }

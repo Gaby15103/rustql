@@ -1,7 +1,7 @@
 use crate::sql_parser::sql_token::{
     Assignment, BinaryOperator, ColumnDef, CreateTableStmt, DataType, DeleteStmt, Expr,
     ForeignKeyDef, InsertStmt, Keyword, LiteralValue, SelectItem, SelectStmt, Statement, Token,
-    UnaryOperator, UpdateStmt,
+    UnaryOperator, UpdateStmt,JoinType,JoinClause
 };
 use crate::sql_parser::{DropTableStmt, OrderBy};
 
@@ -134,6 +134,31 @@ impl Parser {
         self.expect_keyword(Keyword::From)?;
         let from = self.expect_identifier()?;
 
+        let mut joins = Vec::new();
+
+        loop {
+            let join_type = if self.consume_keyword(Keyword::Inner) {
+                self.expect_keyword(Keyword::Join)?;
+                JoinType::Inner
+            } else if self.consume_keyword(Keyword::Left) {
+                self.expect_keyword(Keyword::Join)?;
+                JoinType::Left
+            } else if self.consume_keyword(Keyword::Join) {
+                JoinType::Inner
+            } else {
+                break;
+            };
+
+            let table = self.expect_identifier()?;
+            self.expect_keyword(Keyword::On)?;
+
+            joins.push(JoinClause {
+                join_type,
+                table,
+                on: self.parse_expr(0)?,
+            });
+        }
+
         let where_clause = if self.consume_keyword(Keyword::Where) {
             Some(self.parse_expr(0)?)
         } else {
@@ -168,6 +193,7 @@ impl Parser {
         Ok(SelectStmt {
             columns,
             from,
+            joins,
             where_clause,
             limit,
             order_by,
@@ -373,9 +399,15 @@ impl Parser {
             Token::Keyword(Keyword::Null) => Expr::Literal(LiteralValue::Null),
 
             Token::Identifier(name) => {
-                // Check if this identifier starts a function call: `COUNT(*)`
-                if self.consume_token(&Token::LParen) {
+                if self.consume_token(&Token::Dot) {
+                    let column = self.expect_identifier()?;
+                    Expr::QualifiedIdentifier {
+                        table: name,
+                        column,
+                    }
+                } else if self.consume_token(&Token::LParen) {
                     let mut args = Vec::new();
+
                     if !self.consume_token(&Token::RParen) {
                         loop {
                             if self.consume_token(&Token::Star) {
@@ -383,12 +415,14 @@ impl Parser {
                             } else {
                                 args.push(self.parse_expr(0)?);
                             }
+
                             if !self.consume_token(&Token::Comma) {
                                 break;
                             }
                         }
                         self.expect_token(Token::RParen)?;
                     }
+
                     Expr::FunctionCall { name, args }
                 } else {
                     Expr::Identifier(name)
