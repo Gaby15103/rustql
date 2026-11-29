@@ -9,7 +9,7 @@ mod vm;
 use compiler::{PrepareError, prepare_statement};
 use meta::{MetaAction, MetaError, do_meta_command};
 use repl::{print_prompt, read_input};
-use std::{env, process};
+use std::{env, io, io::Write, process};
 use vm::{ExecuteError, execute_statement};
 
 use crate::sql_parser::{Lexer, Parser};
@@ -53,7 +53,30 @@ fn main() {
 
         use sql_parser::{Lexer, Parser};
 
-        let tokens = Lexer::new(&input_buffer)
+        let mut sql_input = input_buffer.clone();
+
+        if !sql_input.trim_end().ends_with(';') && sql_is_incomplete(&sql_input) {
+            loop {
+                print!("   -> ");
+                io::stdout().flush().unwrap();
+
+                let mut continuation = String::new();
+                read_input(&mut continuation);
+
+                if continuation.is_empty() {
+                    break;
+                }
+
+                sql_input.push('\n');
+                sql_input.push_str(&continuation);
+
+                if sql_input.trim_end().ends_with(';') {
+                    break;
+                }
+            }
+        }
+
+        let tokens = Lexer::new(&sql_input)
             .tokenize()
             .map_err(|error| format!("SQL error: {error}"));
 
@@ -113,4 +136,13 @@ fn main() {
             }
         }
     }
+}
+
+fn sql_is_incomplete(sql: &str) -> bool {
+    let Ok(tokens) = Lexer::new(sql).tokenize() else {
+        return false;
+    };
+
+    let mut parser = Parser::new(tokens);
+    matches!(parser.parse_statements(), Err(error) if error.contains("Eof"))
 }

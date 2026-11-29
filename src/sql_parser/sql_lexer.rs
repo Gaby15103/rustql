@@ -120,7 +120,6 @@ impl Lexer {
             "LEFT" => Token::Keyword(Keyword::Left),
             "JOIN" => Token::Keyword(Keyword::Join),
             "ON" => Token::Keyword(Keyword::On),
-            "." => Token::Dot,
             _ => Token::Identifier(word),
         }
     }
@@ -169,6 +168,7 @@ impl Lexer {
             '/' => Token::Slash,
             ',' => Token::Comma,
             ';' => Token::Semicolon,
+            '.' => Token::Dot,
             '(' => Token::LParen,
             ')' => Token::RParen,
             '!' => {
