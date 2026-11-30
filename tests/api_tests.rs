@@ -1,17 +1,33 @@
-use rustql::{storage::Database, storage::Value};
+use rustql::{
+    execute_sql,
+    storage::Database,
+    vm::StatementResult,
+};
 
-#[cfg(test)]
+#[test]
 fn app_code() -> Result<(), Box<dyn std::error::Error>> {
-    let mut db = Database::open("rustql.db")?;
+    let path = "rustql_api_test.db";
+    let _ = std::fs::remove_file(path);
+    let mut db = Database::open(path)?;
 
-    db.execute("CREATE TABLE users (id INT PRIMARY KEY, name TEXT NOT NULL)")?;
-    db.execute("INSERT INTO users VALUES (1, 'Ada')")?;
+    execute_sql(
+        &mut db,
+        "CREATE TABLE users (id INT PRIMARY KEY, name TEXT NOT NULL)",
+    )?;
+    execute_sql(&mut db, "INSERT INTO users VALUES (1, 'Ada')")?;
 
-    let result = db.query("SELECT id, name FROM users")?;
+    let results = execute_sql(&mut db, "SELECT id, name FROM users")?;
 
-    for row in result.rows {
-        println!("{row:?}");
+    for result in results {
+        if let StatementResult::Query(query) = result {
+            for row in query.rows {
+                println!("{row:?}");
+            }
+        }
     }
 
+    db.close()?;
+    drop(db);
+    std::fs::remove_file(path)?;
     Ok(())
 }

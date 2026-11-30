@@ -163,9 +163,8 @@ fn execute_create_table(
         if statement.if_not_exists =>
             {
                 Ok(())
-            },
-        Err(RustqlError::Parse(_)) | Err(RustqlError::Storage(_)) => todo!(),
-        _ => todo!()
+            }
+        Err(error) => Err(error),
     }
 }
 

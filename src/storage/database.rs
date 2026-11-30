@@ -35,6 +35,12 @@ impl Database {
             catalog
         })
     }
+    pub fn execute(
+        &mut self,
+        sql: &str,
+    ) -> Result<Vec<crate::vm::StatementResult>, crate::RustqlError> {
+        crate::execute_sql(self, sql)
+    }
     pub fn close(&mut self) -> Result<(), RustqlError> {
         let page = encode_catalog(&self.catalog)
             .map_err(|error| StorageError::InvalidCatalog(error.message))?;

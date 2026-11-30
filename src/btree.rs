@@ -509,7 +509,6 @@ pub fn leaf_node_split_and_insert(
     pager.get_page(old_page_num)?;
     pager.get_page(new_page_num)?;
 
-    // Record old_node's max key BEFORE redistributing cells
     let old_max = get_node_max_key(pager, old_page_num)?;
 
     let (old_page, new_page) = pager.get_two_pages_mut(old_page_num, new_page_num)?;
@@ -517,12 +516,10 @@ pub fn leaf_node_split_and_insert(
     let mut new_node = LeafNode::new(new_page.as_mut());
     new_node.initialize();
 
-    // Link parent and next_leaf pointers
     set_node_parent(new_node.page, node_parent(old_node.page));
     new_node.set_next_leaf(old_node.next_leaf());
     old_node.set_next_leaf(new_page_num as u32);
 
-    // Redistribute all 14 cells (13 existing + 1 new) between old_node (left) and new_node (right)
     for i in (0..=LEAF_NODE_MAX_CELLS).rev() {
         let index_within_node = i % LEAF_NODE_LEFT_SPLIT_COUNT;
 
@@ -556,7 +553,7 @@ pub fn leaf_node_split_and_insert(
     new_node.set_num_cells(LEAF_NODE_RIGHT_SPLIT_COUNT as u32);
 
     if is_node_root(old_node.page) {
-        create_new_root(pager, root_page_num, new_page_num);
+        create_new_root(pager, root_page_num, new_page_num)?;
     } else {
         let parent_page_num = node_parent(old_node.page) as usize;
         let new_max = get_node_max_key(pager, old_page_num)?;
@@ -572,14 +569,14 @@ pub fn leaf_node_split_and_insert(
                 let parent_page = pager.get_page(parent_page_num)?;
                 InternalNode::new(parent_page.as_mut()).set_right_child(new_page_num as u32);
             }
-            update_ancestor_max_keys(pager, parent_page_num, old_max, new_right_max);
-            internal_node_insert(pager, root_page_num, parent_page_num, old_page_num);
+            update_ancestor_max_keys(pager, parent_page_num, old_max, new_right_max)?;
+            internal_node_insert(pager, root_page_num, parent_page_num, old_page_num)?;
         } else {
             {
                 let parent_page = pager.get_page(parent_page_num)?;
                 InternalNode::new(parent_page.as_mut()).update_key(old_max, new_max);
             }
-            internal_node_insert(pager, root_page_num, parent_page_num, new_page_num);
+            internal_node_insert(pager, root_page_num, parent_page_num, new_page_num)?;
         }
     }
     Ok(())
