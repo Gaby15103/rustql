@@ -1,9 +1,6 @@
 use std::collections::HashMap;
 use crate::storage::TableSchema;
-
-pub enum CatalogError {
-    TableAlreadyExists(String),
-}
+use crate::error::CatalogError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Catalog {
@@ -22,12 +19,16 @@ impl Catalog {
         self.tables.get(name)
     }
 
-    pub fn insert(&mut self, name: String, entry: TableEntry) -> Result<(), String> {
-        if self.tables.contains_key(&name) {
-            return Err(format!("table '{name}' already exists"));
+    pub fn insert(&mut self, name: String, mut entry: TableEntry) -> Result<(), CatalogError> {
+        let key = name.to_ascii_lowercase();
+
+        if self.tables.contains_key(&key) {
+            return Err(CatalogError::TableAlreadyExists { name: key });
         }
 
-        self.tables.insert(name, entry);
+        entry.schema.name = key.clone();
+        self.tables.insert(key, entry);
+
         Ok(())
     }
     pub fn names(&self) -> Vec<String>{
@@ -43,7 +44,12 @@ impl Catalog {
     pub fn entries(&self) -> impl Iterator<Item = (&String, &TableEntry)> {
         self.tables.iter()
     }
+}
 
+impl Default for Catalog {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

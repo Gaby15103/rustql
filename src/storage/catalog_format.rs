@@ -1,6 +1,6 @@
-use crate::storage::{
-    Catalog, Column, TableEntry, TableSchema, ValueType, PAGE_SIZE,
-};
+use crate::storage::{Catalog, Column, PAGE_SIZE, TableEntry, TableSchema, ValueType};
+use std::error::Error;
+use std::fmt;
 
 const MAGIC: &[u8; 8] = b"RUSTQL01";
 const VERSION: u16 = 1;
@@ -18,6 +18,13 @@ impl CatalogFormatError {
         }
     }
 }
+impl fmt::Display for CatalogFormatError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl Error for CatalogFormatError {}
 
 pub fn encode(catalog: &Catalog) -> Result<[u8; PAGE_SIZE], CatalogFormatError> {
     let mut bytes = Vec::with_capacity(PAGE_SIZE);
@@ -36,7 +43,11 @@ pub fn encode(catalog: &Catalog) -> Result<[u8; PAGE_SIZE], CatalogFormatError> 
             .get(&name)
             .ok_or_else(|| CatalogFormatError::new("missing catalog entry"))?;
 
-        write_string(&mut bytes, &entry.schema.name, &format!("table name '{name}'"))?;
+        write_string(
+            &mut bytes,
+            &entry.schema.name,
+            &format!("table name '{name}'"),
+        )?;
         write_u64(&mut bytes, entry.root_page_num as u64)?;
 
         let column_count = u16::try_from(entry.schema.columns.len())
@@ -124,11 +135,15 @@ fn decode_tables(
             let type_id = reader.read_u8()?;
             let max_length = reader.read_u32()? as usize;
             let flags = reader.read_u8()?;
-            let foreign_key = match reader.read_u8()?{
+            let foreign_key = match reader.read_u8()? {
                 0 => None,
                 1 => Some(crate::storage::ForeignKey {
-                    table: reader.read_string("referenced table name")?.to_ascii_lowercase(),
-                    column: reader.read_string("referenced column name")?.to_ascii_lowercase(),
+                    table: reader
+                        .read_string("referenced table name")?
+                        .to_ascii_lowercase(),
+                    column: reader
+                        .read_string("referenced column name")?
+                        .to_ascii_lowercase(),
                 }),
                 _ => return Err(CatalogFormatError::new("invalid stored foreign-key flag")),
             };
@@ -145,9 +160,7 @@ fn decode_tables(
                 2 => ValueType::Bool,
                 3 => ValueType::Null,
                 _ => {
-                    return Err(CatalogFormatError::new(
-                        "invalid stored column value type",
-                    ));
+                    return Err(CatalogFormatError::new("invalid stored column value type"));
                 }
             };
 
@@ -199,7 +212,7 @@ fn decode_tables(
                     schema,
                 },
             )
-            .map_err(|error| CatalogFormatError::new(error))?;
+            .map_err(|error| CatalogFormatError::new(error.to_string()))?;
     }
 
     Ok(catalog)
@@ -239,10 +252,8 @@ fn write_string(
     value: &str,
     description: &str,
 ) -> Result<(), CatalogFormatError> {
-    let length =
-        u16::try_from(value.len()).map_err(|_| CatalogFormatError::new(format!(
-            "{description} is too long"
-        )))?;
+    let length = u16::try_from(value.len())
+        .map_err(|_| CatalogFormatError::new(format!("{description} is too long")))?;
 
     write_u16(bytes, length)?;
     bytes.extend_from_slice(value.as_bytes());
@@ -256,17 +267,10 @@ struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     fn new(bytes: &'a [u8]) -> Self {
-        Self {
-            bytes,
-            position: 0,
-        }
+        Self { bytes, position: 0 }
     }
 
-    fn expect_bytes(
-        &mut self,
-        expected: &[u8],
-        error: &str,
-    ) -> Result<(), CatalogFormatError> {
+    fn expect_bytes(&mut self, expected: &[u8], error: &str) -> Result<(), CatalogFormatError> {
         let actual = self.read_bytes(expected.len())?;
         if actual != expected {
             return Err(CatalogFormatError::new(error));
@@ -291,26 +295,18 @@ impl<'a> Reader<'a> {
     fn read_u64(&mut self) -> Result<u64, CatalogFormatError> {
         let bytes = self.read_bytes(8)?;
         Ok(u64::from_le_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3],
-            bytes[4], bytes[5], bytes[6], bytes[7],
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
         ]))
     }
 
-    fn read_string(
-        &mut self,
-        description: &str,
-    ) -> Result<String, CatalogFormatError> {
+    fn read_string(&mut self, description: &str) -> Result<String, CatalogFormatError> {
         let length = self.read_u16()? as usize;
         let bytes = self.read_bytes(length)?;
-        String::from_utf8(bytes.to_vec()).map_err(|_| {
-            CatalogFormatError::new(format!("invalid UTF-8 for {description}"))
-        })
+        String::from_utf8(bytes.to_vec())
+            .map_err(|_| CatalogFormatError::new(format!("invalid UTF-8 for {description}")))
     }
 
-    fn read_bytes(
-        &mut self,
-        length: usize,
-    ) -> Result<&'a [u8], CatalogFormatError> {
+    fn read_bytes(&mut self, length: usize) -> Result<&'a [u8], CatalogFormatError> {
         let end = self
             .position
             .checked_add(length)
