@@ -1,0 +1,505 @@
+use super::constraints;
+use super::expressions;
+use crate::btree::{Cursor, LeafNode, LEAF_NODE_MAX_CELLS, leaf_node_split_and_insert};
+use crate::error::{RustqlError, StatementError, StorageError};
+use crate::sql_parser::{
+    CreateTableStmt, DeleteStmt, DropTableStmt, InsertStmt, UpdateStmt,
+};
+use crate::storage::{
+    Column, Database, ForeignKey, Row, TableEntry, TableSchema, Value, ValueType,
+};
+use std::collections::HashSet;
+
+pub(crate) fn execute_create_table(
+    statement: &CreateTableStmt,
+    database: &mut Database,
+) -> Result<(), RustqlError> {
+    if statement.columns.is_empty() {
+        return Err(StatementError::InvalidRow.into());
+    }
+
+    let mut names = HashSet::new();
+    for column in &statement.columns {
+        if !names.insert(column.name.to_ascii_lowercase()) {
+            return Err(StatementError::DuplicateColumn.into());
+        }
+    }
+
+    let mut primary_key_index = None;
+    let mut columns = Vec::with_capacity(statement.columns.len());
+
+    for (index, column) in statement.columns.iter().enumerate() {
+        if column.is_primary_key {
+            if primary_key_index.is_some() {
+                return Err(StatementError::PrimaryKeyRequired.into());
+            }
+
+            if column.data_type != crate::sql_parser::DataType::Int {
+                return Err(StatementError::PrimaryKeyMustBeInteger.into());
+            }
+
+            primary_key_index = Some(index);
+        }
+
+        let value_type = match column.data_type {
+            crate::sql_parser::DataType::Int => ValueType::Integer,
+            crate::sql_parser::DataType::Text => ValueType::Text,
+            crate::sql_parser::DataType::Bool => ValueType::Bool,
+        };
+
+        let foreign_key = if let Some(reference) = &column.foreign_key {
+            let referenced_entry = database
+                .table(&reference.table)
+                .ok_or(StatementError::TableNotFound)?
+                .clone();
+
+            let referenced_index =
+                expressions::column_index(&referenced_entry.schema, &reference.column)?;
+            let referenced_column =
+                &referenced_entry.schema.columns[referenced_index];
+
+            if referenced_column.value_type != value_type {
+                return Err(StatementError::InvalidRow.into());
+            }
+
+            if referenced_entry.schema.primary_key_index != Some(referenced_index)
+                && !referenced_column.unique
+            {
+                return Err(StatementError::InvalidRow.into());
+            }
+
+            Some(ForeignKey {
+                table: reference.table.to_ascii_lowercase(),
+                column: reference.column.to_ascii_lowercase(),
+            })
+        } else {
+            None
+        };
+
+        columns.push(Column {
+            name: column.name.clone(),
+            value_type,
+            max_length: match column.data_type {
+                crate::sql_parser::DataType::Text => Some(255),
+                _ => None,
+            },
+            nullable: column.is_nullable && !column.is_primary_key,
+            unique: column.is_unique || column.is_primary_key,
+            foreign_key,
+        });
+    }
+
+    let schema = TableSchema {
+        name: statement.table.clone(),
+        columns,
+        primary_key_index,
+    };
+
+    match database.create_table(schema) {
+        Ok(()) => Ok(()),
+        Err(RustqlError::Statement(StatementError::TableAlreadyExists))
+        if statement.if_not_exists =>
+            {
+                Ok(())
+            }
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn execute_insert(
+    statement: &InsertStmt,
+    database: &mut Database,
+) -> Result<(), RustqlError> {
+    let entry = database
+        .table(&statement.table)
+        .ok_or(StatementError::TableNotFound)?
+        .clone();
+
+    let new_rows = statement
+        .values
+        .iter()
+        .map(|values| {
+            bind_insert_row(&entry.schema, statement.columns.as_deref(), values)
+        })
+        .collect::<Result<Vec<_>, StatementError>>()?;
+
+    let mut final_rows = read_table_rows(database, &entry)?;
+    final_rows.extend(new_rows.iter().cloned());
+
+    validate_table_constraints(&final_rows, &entry.schema)?;
+    constraints::validate_foreign_keys(database, &entry.schema, &final_rows)?;
+
+    for row in &new_rows {
+        insert_row(database, &entry, row)?;
+    }
+
+    Ok(())
+}
+
+pub(crate) fn execute_update(
+    statement: &UpdateStmt,
+    database: &mut Database,
+) -> Result<(), RustqlError> {
+    let entry = database
+        .table(&statement.table)
+        .ok_or(StatementError::TableNotFound)?
+        .clone();
+
+    if statement.assignments.is_empty() {
+        return Err(StatementError::InvalidRow.into());
+    }
+
+    if let Some(where_clause) = &statement.where_clause {
+        expressions::validate_select_expr(where_clause, &entry.schema)?;
+    }
+
+    let mut assignment_indices = Vec::with_capacity(statement.assignments.len());
+    let mut seen_columns = HashSet::new();
+
+    for assignment in &statement.assignments {
+        let index = expressions::column_index(&entry.schema, &assignment.column)?;
+
+        if !seen_columns.insert(index) {
+            return Err(StatementError::InvalidRow.into());
+        }
+
+        expressions::validate_select_expr(&assignment.value, &entry.schema)?;
+        assignment_indices.push(index);
+    }
+
+    let mut proposed_rows = read_table_rows(database, &entry)?;
+
+    for row in &mut proposed_rows {
+        let matches = match &statement.where_clause {
+            Some(condition) => {
+                expressions::evaluate_condition(condition, row, &entry.schema)?
+            }
+            None => true,
+        };
+
+        if !matches {
+            continue;
+        }
+
+        let updated_values = statement
+            .assignments
+            .iter()
+            .map(|assignment| {
+                expressions::evaluate_value(
+                    &assignment.value,
+                    row,
+                    &entry.schema,
+                )
+            })
+            .collect::<Result<Vec<_>, StatementError>>()?;
+
+        for (&index, value) in assignment_indices.iter().zip(updated_values) {
+            row.values[index] = value;
+        }
+
+        *row = entry
+            .schema
+            .make_row(row.values.clone())
+            .map_err(|_| StatementError::InvalidRow)?;
+    }
+
+    validate_table_constraints(&proposed_rows, &entry.schema)?;
+    constraints::validate_foreign_keys(database, &entry.schema, &proposed_rows)?;
+    constraints::validate_no_referenced_values_removed(
+        database,
+        &entry,
+        &proposed_rows,
+    )?;
+
+    rewrite_table(database, &entry, &proposed_rows)
+}
+
+pub(crate) fn execute_delete(
+    statement: &DeleteStmt,
+    database: &mut Database,
+) -> Result<(), RustqlError> {
+    let entry = database
+        .table(&statement.table)
+        .ok_or(StatementError::TableNotFound)?
+        .clone();
+
+    if let Some(where_clause) = &statement.where_clause {
+        expressions::validate_select_expr(where_clause, &entry.schema)?;
+    }
+
+    let mut proposed_rows = Vec::new();
+
+    for row in read_table_rows(database, &entry)? {
+        let should_delete = match &statement.where_clause {
+            Some(condition) => {
+                expressions::evaluate_condition(condition, &row, &entry.schema)?
+            }
+            None => true,
+        };
+
+        if !should_delete {
+            proposed_rows.push(row);
+        }
+    }
+
+    constraints::validate_no_referenced_values_removed(
+        database,
+        &entry,
+        &proposed_rows,
+    )?;
+
+    rewrite_table(database, &entry, &proposed_rows)
+}
+
+pub(crate) fn execute_drop_table(
+    statement: &DropTableStmt,
+    database: &mut Database,
+) -> Result<(), RustqlError> {
+    if database.drop_table(&statement.table) || statement.if_exists {
+        Ok(())
+    } else {
+        Err(StatementError::TableNotFound.into())
+    }
+}
+
+fn bind_insert_row(
+    schema: &TableSchema,
+    requested_columns: Option<&[String]>,
+    parsed_values: &[crate::sql_parser::Expr],
+) -> Result<Row, StatementError> {
+    fn literal_value(
+        expression: &crate::sql_parser::Expr,
+    ) -> Result<Value, StatementError> {
+        match expression {
+            crate::sql_parser::Expr::Literal(
+                crate::sql_parser::LiteralValue::Integer(value),
+            ) => Ok(Value::Integer(*value)),
+            crate::sql_parser::Expr::Literal(
+                crate::sql_parser::LiteralValue::String(value),
+            ) => Ok(Value::Text(value.clone())),
+            crate::sql_parser::Expr::Literal(
+                crate::sql_parser::LiteralValue::Boolean(value),
+            ) => Ok(Value::Bool(*value)),
+            crate::sql_parser::Expr::Literal(
+                crate::sql_parser::LiteralValue::Null,
+            ) => Ok(Value::Null),
+            _ => Err(StatementError::UnsupportedExpression),
+        }
+    }
+
+    let mut ordered = vec![Value::Null; schema.columns.len()];
+
+    if let Some(requested_columns) = requested_columns {
+        if requested_columns.len() != parsed_values.len() {
+            return Err(StatementError::InvalidRow);
+        }
+
+        for (column_name, expression) in
+            requested_columns.iter().zip(parsed_values)
+        {
+            let index = schema
+                .columns
+                .iter()
+                .position(|column| {
+                    column.name.eq_ignore_ascii_case(column_name)
+                })
+                .ok_or(StatementError::ColumnNotFound)?;
+
+            if ordered[index] != Value::Null {
+                return Err(StatementError::InvalidRow);
+            }
+
+            ordered[index] = literal_value(expression)?;
+        }
+    } else {
+        if parsed_values.len() != schema.columns.len() {
+            return Err(StatementError::InvalidRow);
+        }
+
+        for (index, expression) in parsed_values.iter().enumerate() {
+            ordered[index] = literal_value(expression)?;
+        }
+    }
+
+    schema
+        .make_row(ordered)
+        .map_err(|_| StatementError::InvalidRow)
+}
+
+fn insert_row(
+    database: &mut Database,
+    entry: &TableEntry,
+    row: &Row,
+) -> Result<(), RustqlError> {
+    let schema = &entry.schema;
+
+    if !schema.validate(row) {
+        return Err(StatementError::InvalidRow.into());
+    }
+
+    let key = schema
+        .primary_key_index
+        .and_then(|index| row.values.get(index))
+        .and_then(|value| match value {
+            Value::Integer(value) => u32::try_from(*value).ok(),
+            _ => None,
+        })
+        .ok_or(StatementError::InvalidRow)?;
+
+    let row_bytes = row
+        .to_bytes(schema)
+        .map_err(StorageError::Row)?;
+
+    let mut cursor =
+        Cursor::find(&mut database.pager, entry.root_page_num, 0)?;
+
+    let page_num = cursor.page_num;
+    let cell_num = cursor.cell_num;
+    let page = database.pager.get_page(page_num)?;
+    let num_cells =
+        LeafNode::new(page.as_mut()).num_cells() as usize;
+
+    if cell_num < num_cells {
+        let existing_key =
+            LeafNode::new(page.as_mut()).key(cell_num);
+
+        if existing_key == key {
+            return Err(StatementError::DuplicateKey.into());
+        }
+    }
+
+    if num_cells >= LEAF_NODE_MAX_CELLS {
+        leaf_node_split_and_insert(
+            &mut database.pager,
+            entry.root_page_num,
+            page_num,
+            cell_num,
+            key,
+            &row_bytes,
+        );
+    } else {
+        let page = database.pager.get_page(page_num)?;
+        LeafNode::new(page.as_mut())
+            .insert(cell_num, key, &row_bytes);
+    }
+
+    Ok(())
+}
+
+fn rewrite_table(
+    database: &mut Database,
+    entry: &TableEntry,
+    rows: &[Row],
+) -> Result<(), RustqlError> {
+    let primary_key_index = entry
+        .schema
+        .primary_key_index
+        .ok_or(StatementError::InvalidRow)?;
+
+    let mut seen_keys = HashSet::new();
+
+    for row in rows {
+        if !entry.schema.validate(row) {
+            return Err(StatementError::InvalidRow.into());
+        }
+
+        let key = match row.values.get(primary_key_index) {
+            Some(Value::Integer(value)) => {
+                u32::try_from(*value)
+                    .map_err(|_| StatementError::InvalidRow)?
+            }
+            _ => return Err(StatementError::InvalidRow.into()),
+        };
+
+        if !seen_keys.insert(key) {
+            return Err(StatementError::DuplicateKey.into());
+        }
+    }
+
+    validate_table_constraints(rows, &entry.schema)?;
+
+    {
+        let page = database.pager.get_page(entry.root_page_num)?;
+        LeafNode::new(page.as_mut()).initialize();
+        crate::btree::set_node_root(page.as_mut(), true);
+    }
+
+    for row in rows {
+        insert_row(database, entry, row)?;
+    }
+
+    Ok(())
+}
+
+fn read_table_rows(
+    database: &mut Database,
+    entry: &TableEntry,
+) -> Result<Vec<Row>, RustqlError> {
+    let mut rows = Vec::new();
+    let mut cursor =
+        Cursor::table_start(&mut database.pager, entry.root_page_num)?;
+
+    while !cursor.end_of_table {
+        let bytes = cursor.value()?;
+        let row = Row::from_bytes(bytes, &entry.schema)
+            .map_err(StorageError::Row)?;
+
+        rows.push(row);
+        cursor.advance()?;
+    }
+
+    Ok(rows)
+}
+
+fn validate_table_constraints(
+    rows: &[Row],
+    schema: &TableSchema,
+) -> Result<(), StatementError> {
+    let primary_key_index = schema
+        .primary_key_index
+        .ok_or(StatementError::PrimaryKeyRequired)?;
+
+    let mut primary_keys = HashSet::new();
+    let mut unique_values: Vec<(usize, Vec<Value>)> = schema
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(_, column)| column.unique)
+        .map(|(index, _)| (index, Vec::new()))
+        .collect();
+
+    for row in rows {
+        schema.make_row(row.values.clone()).map_err(|error| {
+            match error {
+                crate::storage::RowError::NotNullViolation { .. } => {
+                    StatementError::NotNullViolation
+                }
+                _ => StatementError::InvalidRow,
+            }
+        })?;
+
+        let key = match row.values.get(primary_key_index) {
+            Some(Value::Integer(value)) => u32::try_from(*value)
+                .map_err(|_| StatementError::InvalidRow)?,
+            _ => return Err(StatementError::InvalidRow),
+        };
+
+        if !primary_keys.insert(key) {
+            return Err(StatementError::DuplicateKey);
+        }
+
+        for (index, seen_values) in &mut unique_values {
+            let value = &row.values[*index];
+
+            if value != &Value::Null {
+                if seen_values.contains(value) {
+                    return Err(StatementError::UniqueViolation);
+                }
+
+                seen_values.push(value.clone());
+            }
+        }
+    }
+
+    Ok(())
+}
