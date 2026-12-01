@@ -50,5 +50,17 @@ pub fn execute_statement(
             dml::execute_drop_table(statement, database)?;
             Ok(StatementResult::Command { rows_affected: 0 })
         }
+        Statement::Begin => {
+            database.begin()?;
+            Ok(StatementResult::Command { rows_affected: 0 })
+        }
+        Statement::Commit => {
+            database.commit()?;
+            Ok(StatementResult::Command { rows_affected: 0 })
+        }
+        Statement::Rollback => {
+            database.rollback()?;
+            Ok(StatementResult::Command { rows_affected: 0 })
+        }
     }
 }

@@ -120,6 +120,10 @@ impl Lexer {
             "LEFT" => Token::Keyword(Keyword::Left),
             "JOIN" => Token::Keyword(Keyword::Join),
             "ON" => Token::Keyword(Keyword::On),
+            "BEGIN" => Token::Keyword(Keyword::Begin),
+            "COMMIT" => Token::Keyword(Keyword::Commit),
+            "ROLLBACK" => Token::Keyword(Keyword::Rollback),
+            "TRANSACTION" => Token::Keyword(Keyword::Transaction),
             _ => Token::Identifier(word),
         }
     }

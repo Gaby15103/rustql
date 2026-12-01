@@ -85,6 +85,10 @@ pub enum Keyword {
     Left,
     Join,
     On,
+    Begin,
+    Commit,
+    Rollback,
+    Transaction,
 }
 
 #[derive(Debug, PartialEq, Clone)]
@@ -95,6 +99,9 @@ pub enum Statement {
     Update(UpdateStmt),
     Delete(DeleteStmt),
     DropTable(DropTableStmt),
+    Begin,
+    Commit,
+    Rollback,
 }
 
 #[derive(Debug, PartialEq, Clone)]

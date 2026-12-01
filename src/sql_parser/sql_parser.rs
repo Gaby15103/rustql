@@ -1,7 +1,7 @@
 use crate::sql_parser::sql_token::{
     Assignment, BinaryOperator, ColumnDef, CreateTableStmt, DataType, DeleteStmt, Expr,
-    ForeignKeyDef, InsertStmt, Keyword, LiteralValue, SelectItem, SelectStmt, Statement, Token,
-    UnaryOperator, UpdateStmt,JoinType,JoinClause
+    ForeignKeyDef, InsertStmt, JoinClause, JoinType, Keyword, LiteralValue, SelectItem, SelectStmt,
+    Statement, Token, UnaryOperator, UpdateStmt,
 };
 use crate::sql_parser::{DropTableStmt, OrderBy};
 
@@ -96,6 +96,9 @@ impl Parser {
             Token::Keyword(Keyword::Update) => Statement::Update(self.parse_update()?),
             Token::Keyword(Keyword::Delete) => Statement::Delete(self.parse_delete()?),
             Token::Keyword(Keyword::Drop) => Statement::DropTable(self.parse_drop_table()?),
+            Token::Keyword(Keyword::Begin) => self.parse_begin()?,
+            Token::Keyword(Keyword::Commit) => self.parse_commit()?,
+            Token::Keyword(Keyword::Rollback) => self.parse_rollback()?,
             other => {
                 return Err(format!(
                     "Unexpected token at start of statement: {:?}",
@@ -310,7 +313,7 @@ impl Parser {
                 is_primary_key,
                 is_nullable,
                 is_unique,
-                foreign_key
+                foreign_key,
             });
 
             if !self.consume_token(&Token::Comma) {
@@ -471,6 +474,24 @@ impl Parser {
         let _ = self.peek_nth(0);
 
         Ok(lhs)
+    }
+
+    fn parse_begin(&mut self) -> Result<Statement, String> {
+        self.expect_keyword(Keyword::Begin)?;
+        self.consume_keyword(Keyword::Transaction);
+        Ok(Statement::Begin)
+    }
+
+    fn parse_commit(&mut self) -> Result<Statement, String> {
+        self.expect_keyword(Keyword::Commit)?;
+        self.consume_keyword(Keyword::Transaction);
+        Ok(Statement::Commit)
+    }
+
+    fn parse_rollback(&mut self) -> Result<Statement, String> {
+        self.expect_keyword(Keyword::Rollback)?;
+        self.consume_keyword(Keyword::Transaction);
+        Ok(Statement::Rollback)
     }
 }
 fn prefix_binding_power(op: UnaryOperator) -> ((), u8) {

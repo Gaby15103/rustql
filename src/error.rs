@@ -5,6 +5,7 @@ pub enum RustqlError {
     Parse(ParseError),
     Statement(StatementError),
     Storage(StorageError),
+    Transaction(TransactionError),
 }
 
 #[derive(Debug)]
@@ -30,6 +31,11 @@ pub enum StatementError {
     UniqueViolation,
     ForeignKeyViolation(String),
     AmbiguousColumn(String),
+    TransactionAlreadyActive,
+    NoActiveTransaction,
+    JournalCorrupted,
+    JournalChecksumMismatch,
+    CommitFailed,
 }
 
 #[derive(Debug)]
@@ -49,6 +55,15 @@ pub enum StorageError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CatalogError {
     TableAlreadyExists { name: String },
+}
+
+#[derive(Debug)]
+pub enum TransactionError {
+    TransactionAlreadyActive,
+    NoActiveTransaction,
+    JournalCorrupted,
+    JournalChecksumMismatch,
+    CommitFailed,
 }
 
 impl From<ParseError> for RustqlError {
@@ -99,6 +114,7 @@ impl fmt::Display for RustqlError {
             Self::Parse(error) => write!(f, "parse error: {error}"),
             Self::Statement(error) => write!(f, "statement error: {error}"),
             Self::Storage(error) => write!(f, "storage error: {error}"),
+            RustqlError::Transaction(error) => write!(f, "{error}"),
         }
     }
 }
@@ -136,6 +152,11 @@ impl fmt::Display for StatementError {
             Self::AmbiguousColumn(name) => {
                 write!(f, "ambiguous column name: {name}")
             }
+            Self::TransactionAlreadyActive => write!(f, "transaction already active"),
+            Self::NoActiveTransaction => write!(f, "no active transaction"),
+            Self::JournalCorrupted => write!(f, ""),
+            Self::JournalChecksumMismatch => write!(f, ""),
+            Self::CommitFailed => write!(f, ""),
         }
     }
 }
@@ -149,6 +170,7 @@ impl fmt::Display for CatalogError {
     }
 }
 impl Error for CatalogError {}
+
 
 impl From<CatalogError> for StorageError {
     fn from(error: CatalogError) -> Self {
@@ -193,6 +215,30 @@ impl fmt::Display for StorageError {
         }
     }
 }
+
+impl std::fmt::Display for TransactionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TransactionAlreadyActive => {
+                write!(f, "a transaction is already active")
+            }
+            Self::NoActiveTransaction => {
+                write!(f, "no transaction is active")
+            }
+            Self::JournalCorrupted => {
+                write!(f, "transaction journal is corrupted")
+            }
+            Self::JournalChecksumMismatch => {
+                write!(f, "transaction journal checksum mismatch")
+            }
+            Self::CommitFailed => {
+                write!(f, "transaction commit failed")
+            }
+        }
+    }
+}
+
+impl std::error::Error for TransactionError {}
 
 impl fmt::Display for crate::storage::RowError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -239,6 +285,7 @@ impl Error for RustqlError {
             Self::Parse(error) => Some(error),
             Self::Statement(error) => Some(error),
             Self::Storage(error) => Some(error),
+            Self::Transaction(error) => Some(error),
         }
     }
 }

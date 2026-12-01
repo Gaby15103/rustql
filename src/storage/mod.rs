@@ -4,6 +4,7 @@ pub mod pager;
 pub mod record;
 pub mod schema;
 pub mod catalog_format;
+pub(crate) mod journal;
 
 pub use catalog::{Catalog, TableEntry};
 pub use database::Database;
