@@ -30,14 +30,14 @@ fn checksum(bytes: &[u8]) -> u32 {
     hash
 }
 
-/// Write and sync a committed page-image journal, apply it to the database,
-/// then clear the journal. If applying fails, the journal remains for recovery.
 pub(crate) fn write_commit(
     journal_path: &Path,
     database_path: &Path,
     num_pages: usize,
     pages: &[Option<Box<[u8; PAGE_SIZE]>>],
 ) -> Result<(), StorageError> {
+    recover(journal_path, database_path)?;
+
     if num_pages == 0 || num_pages > TABLE_MAX_PAGES || num_pages > pages.len() {
         return Err(invalid_journal("invalid page count in commit"));
     }
@@ -67,7 +67,6 @@ pub(crate) fn write_commit(
         .write(true)
         .open(journal_path)?;
 
-    // The marker is deliberately written only after the body is synced.
     journal.write_all(&body)?;
     journal.write_all(&body_checksum.to_le_bytes())?;
     journal.sync_all()?;
@@ -75,10 +74,9 @@ pub(crate) fn write_commit(
     journal.write_all(COMMIT_MARKER)?;
     journal.sync_all()?;
 
-    apply_committed_journal(journal_path, database_path)
+    recover(journal_path, database_path)
 }
 
-/// Replay a complete committed journal if one exists.
 pub(crate) fn recover(
     journal_path: &Path,
     database_path: &Path,
@@ -96,7 +94,6 @@ pub(crate) fn recover(
     let mut bytes = Vec::new();
     journal.read_to_end(&mut bytes)?;
 
-    // No complete commit marker means commit did not reach its commit point.
     if bytes.len() < COMMIT_MARKER.len()
         || !bytes.ends_with(COMMIT_MARKER)
     {
@@ -123,13 +120,6 @@ pub(crate) fn recover(
 
     apply_body(body, database_path)?;
     clear_journal(journal_path)
-}
-
-fn apply_committed_journal(
-    journal_path: &Path,
-    database_path: &Path,
-) -> Result<(), StorageError> {
-    recover(journal_path, database_path)
 }
 
 fn apply_body(body: &[u8], database_path: &Path) -> Result<(), StorageError> {

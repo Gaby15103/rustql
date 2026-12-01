@@ -376,7 +376,7 @@ fn insert_row(
             cell_num,
             key,
             &row_bytes,
-        );
+        )?;
     } else {
         let page = database.pager.get_page(page_num)?;
         LeafNode::new(page.as_mut())

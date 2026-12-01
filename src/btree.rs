@@ -662,7 +662,7 @@ pub fn internal_node_split_and_insert(
         new_page_num
     };
 
-    internal_node_insert(pager, root_page_num, destination_page_num, child_page_num);
+    internal_node_insert(pager, root_page_num, destination_page_num, child_page_num)?;
     set_node_parent(
         pager.get_page(child_page_num)?.as_mut(),
         destination_page_num as u32,
@@ -690,13 +690,13 @@ pub fn internal_node_split_and_insert(
                 pager.get_page(new_page_num)?.as_mut(),
                 parent_page_num as u32,
             );
-            internal_node_insert(pager, root_page_num, parent_page_num, old_page_num);
+            internal_node_insert(pager, root_page_num, parent_page_num, old_page_num)?;
         } else {
             {
                 let parent_page = pager.get_page(parent_page_num)?;
                 InternalNode::new(parent_page.as_mut()).update_key(old_max, max_after_split);
             }
-            internal_node_insert(pager, root_page_num, parent_page_num, new_page_num);
+            internal_node_insert(pager, root_page_num, parent_page_num, new_page_num)?;
             set_node_parent(
                 pager.get_page(new_page_num)?.as_mut(),
                 parent_page_num as u32,
@@ -725,7 +725,7 @@ pub fn internal_node_insert(
     };
 
     if original_num_keys >= INTERNAL_NODE_MAX_CELLS {
-        internal_node_split_and_insert(pager, root_page_num, parent_page_num, child_page_num);
+        internal_node_split_and_insert(pager, root_page_num, parent_page_num, child_page_num)?;
         return Ok(());
     }
 
@@ -852,10 +852,10 @@ pub fn print_tree(
                 entries.push((node.child(i) as usize, node.key(i)));
             }
             for (child, key) in entries {
-                print_tree(pager, child, indentation_level + 1);
+                print_tree(pager, child, indentation_level + 1)?;
                 println!("{}  - key {}", indent, key);
             }
-            print_tree(pager, right_child, indentation_level + 1);
+            print_tree(pager, right_child, indentation_level + 1)?;
         }
     }
     Ok(())
