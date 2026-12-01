@@ -121,3 +121,62 @@ fn incomplete_journal_is_ignored() {
     let _ = std::fs::remove_file(path);
     let _ = std::fs::remove_file(journal);
 }
+
+#[test]
+fn standalone_insert_is_committed_after_execute() {
+    let (path, journal) = test_path("standalone_insert");
+
+    {
+        let mut db = Database::open(path.to_str().unwrap()).unwrap();
+        db.execute("CREATE TABLE items (id INT PRIMARY KEY, name TEXT)")
+            .unwrap();
+        db.execute("INSERT INTO items VALUES (1, 'committed')")
+            .unwrap();
+        db.close().unwrap();
+    }
+
+    {
+        let mut db = Database::open(path.to_str().unwrap()).unwrap();
+        assert_eq!(
+            query_rows(&mut db, "SELECT id, name FROM items").len(),
+            1
+        );
+    }
+}
+#[test]
+fn close_discards_open_explicit_transaction() {
+    let (path, journal) = test_path("close_active_transaction");
+
+    {
+        let mut db = Database::open(path.to_str().unwrap()).unwrap();
+        db.execute("CREATE TABLE items (id INT PRIMARY KEY)")
+            .unwrap();
+        db.execute("BEGIN").unwrap();
+        db.execute("INSERT INTO items VALUES (1)").unwrap();
+        db.close().unwrap();
+    }
+
+    {
+        let mut db = Database::open(path.to_str().unwrap()).unwrap();
+        assert!(query_rows(&mut db, "SELECT id FROM items").is_empty());
+    }
+}
+#[test]
+fn committed_journal_replays_to_database() {
+    let (path, journal) = test_path("journal_recovery");
+
+    {
+        let mut db = Database::open(path.to_str().unwrap()).unwrap();
+        db.execute("CREATE TABLE items (id INT PRIMARY KEY)")
+            .unwrap();
+        db.execute("BEGIN").unwrap();
+        db.execute("INSERT INTO items VALUES (1)").unwrap();
+        db.execute("COMMIT").unwrap();
+    }
+
+    let recovered = Database::open(path.to_str().unwrap()).unwrap();
+    assert_eq!(
+        query_rows(&mut { recovered }, "SELECT id FROM items").len(),
+        1
+    );
+}

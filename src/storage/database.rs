@@ -20,9 +20,9 @@ pub struct Database {
     pub pager: Pager,
     pub catalog: Catalog,
 
-    transaction: Option<TransactionSnapshot>,
-    database_path: PathBuf,
-    journal_path: PathBuf,
+    pub(crate) transaction: Option<TransactionSnapshot>,
+    pub(crate) database_path: PathBuf,
+    pub(crate) journal_path: PathBuf,
 }
 
 impl Database {
@@ -53,10 +53,15 @@ impl Database {
             pager,
             catalog,
             transaction: None,
-            database_path: PathBuf::from(file_path),
+            database_path,
             journal_path
         })
     }
+
+    pub fn is_transaction_active(&self) -> bool {
+        self.transaction.is_some()
+    }
+
     pub fn execute(
         &mut self,
         sql: &str,
@@ -67,17 +72,6 @@ impl Database {
     pub fn close(&mut self) -> Result<(), RustqlError> {
         if self.transaction.is_some() {
             self.rollback()?;
-        }
-
-        let page = encode_catalog(&self.catalog)
-            .map_err(|error| StorageError::InvalidCatalog(error.message))?;
-
-        self.pager.get_page(0)?.copy_from_slice(&page);
-
-        for page_num in 0..self.pager.num_pages {
-            if self.pager.pages[page_num].is_some() {
-                self.pager.flush(page_num, PAGE_SIZE)?;
-            }
         }
 
         self.pager.file.sync_all()?;

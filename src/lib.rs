@@ -1,15 +1,18 @@
 // src/lib.rs
 pub mod btree;
 pub mod compiler;
+pub mod error;
 pub mod meta;
 pub mod repl;
 pub mod sql_parser;
 pub mod storage;
 pub mod vm;
-pub mod error;
 pub use error::*;
 
-pub fn execute_sql(database: &mut storage::Database, sql: &str) -> Result<Vec<vm::StatementResult>, RustqlError> {
+pub fn execute_sql(
+    database: &mut storage::Database,
+    sql: &str,
+) -> Result<Vec<vm::StatementResult>, RustqlError> {
     let tokens = sql_parser::Lexer::new(sql)
         .tokenize()
         .map_err(ParseError::Lex)?;
@@ -22,11 +25,25 @@ pub fn execute_sql(database: &mut storage::Database, sql: &str) -> Result<Vec<vm
 
     for statement in &statements {
         let savepoint = database.transaction_savepoint();
+        let implicit_transaction = statement.is_write() && !database.is_transaction_active();
+
+        if implicit_transaction {
+            database.begin()?;
+        }
 
         match vm::execute_statement(statement, database) {
-            Ok(result) => results.push(result),
+            Ok(result) => {
+                results.push(result);
+                if implicit_transaction {
+                    database.commit()?;
+                }
+            },
             Err(error) => {
-                database.restore_savepoint(savepoint);
+                if implicit_transaction {
+                    database.rollback()?;
+                }else{
+                    database.restore_savepoint(savepoint);
+                }
                 return Err(error);
             }
         }

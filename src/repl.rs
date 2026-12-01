@@ -5,15 +5,16 @@ pub fn print_prompt() {
     io::stdout().flush().expect("Failed to flush stdout");
 }
 
-pub fn read_input(buffer: &mut String) {
+pub fn read_input(buffer: &mut String) -> bool {
     buffer.clear();
     let bytes_read = io::stdin().read_line(buffer).expect("Error reading input");
 
     if bytes_read == 0 {
         println!();
-        std::process::exit(0);
+        return false;
     }
 
     let trimmed_len = buffer.trim_end().len();
     buffer.truncate(trimmed_len);
+    true
 }

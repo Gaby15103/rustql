@@ -256,3 +256,22 @@ pub struct OrderBy {
     pub column: String,
     pub descending: bool,
 }
+impl Statement {
+    pub(crate) fn is_write(&self) -> bool {
+        matches!(
+            self,
+            Statement::CreateTable(_)
+                | Statement::Insert(_)
+                | Statement::Update(_)
+                | Statement::Delete(_)
+                | Statement::DropTable(_)
+        )
+    }
+
+    pub(crate) fn is_transaction_control(&self) -> bool {
+        matches!(
+            self,
+            Statement::Begin | Statement::Commit | Statement::Rollback
+        )
+    }
+}
