@@ -1,6 +1,9 @@
 use std::fmt;
 use crate::storage::{RowError, TableSchema, ValueType};
 
+pub const NULL_BITMAP_SIZE: usize = 64;
+pub const MAX_COLUMNS: usize = NULL_BITMAP_SIZE * 8;
+pub const RECORD_DATA_SIZE: usize = 4 + 255 + 255;
 pub const ROW_SIZE: usize = 4 + 255 + 255;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,45 +38,48 @@ impl Row {
     }
 
     fn serialize(&self, schema: &TableSchema, destination: &mut [u8]) -> Result<(), RowError> {
-        if !schema.validate(self) {
-            return Err(RowError::TypeMismatch {
-                column: "row".to_owned(),
-            });
-        }
+        schema.make_row(self.values.clone())?;
+        schema.record_size()?;
 
-        let expected_size = schema.record_size()?;
-        if destination.len() != ROW_SIZE || expected_size > ROW_SIZE {
+        if destination.len() != ROW_SIZE {
             return Err(RowError::InvalidRecordSize {
                 expected: ROW_SIZE,
-                actual: expected_size,
+                actual: destination.len(),
             });
         }
 
         destination.fill(0);
-        let mut offset = 0;
+        let mut offset = NULL_BITMAP_SIZE;
 
-        for (column, value) in schema.columns.iter().zip(&self.values) {
+        for (index, (column, value)) in
+            schema.columns.iter().zip(&self.values).enumerate()
+        {
             let width = column.encoded_width()?;
 
             match value {
+                Value::Null => {
+                    // Bit 1 means the corresponding column is NULL.
+                    destination[index / 8] |= 1 << (index % 8);
+                }
                 Value::Integer(value) => {
-                    let value = u32::try_from(*value).map_err(|_| RowError::IntegerOutOfRange {
-                        column: column.name.clone(),
+                    let encoded = u32::try_from(*value).map_err(|_| {
+                        RowError::IntegerOutOfRange {
+                            column: column.name.clone(),
+                        }
                     })?;
 
-                    destination[offset..offset + 4].copy_from_slice(&value.to_ne_bytes());
+                    destination[offset..offset + 4]
+                        .copy_from_slice(&encoded.to_ne_bytes());
                 }
                 Value::Text(text) => {
-                    copy_fixed_text(&mut destination[offset..offset + width], text);
+                    copy_fixed_text(
+                        &mut destination[offset..offset + width],
+                        text,
+                    );
                 }
                 Value::Bool(value) => {
                     destination[offset] = u8::from(*value);
-                },
-                Value::Null => {
-                    return Err(RowError::UnsupportedNull {
-                        column: column.name.clone(),
-                    });
-                },
+                }
             }
 
             offset += width;
@@ -83,32 +89,44 @@ impl Row {
     }
 
     fn deserialize(schema: &TableSchema, source: &[u8]) -> Result<Self, RowError> {
-        let expected_size = schema.record_size()?;
-        if source.len() != ROW_SIZE  || expected_size > ROW_SIZE {
-            return Err(RowError::InvalidRecordSize {
-                expected: ROW_SIZE,
-                actual: source.len(),
-            });
-        }
+        schema.record_size()?;
 
         let mut values = Vec::with_capacity(schema.columns.len());
-        let mut offset = 0;
+        let mut offset = NULL_BITMAP_SIZE;
 
-        for column in &schema.columns {
+        for (index, column) in schema.columns.iter().enumerate() {
             let width = column.encoded_width()?;
+            let is_null = source[index / 8] & (1 << (index % 8)) != 0;
+
+            if is_null {
+                if !column.nullable {
+                    return Err(RowError::NotNullViolation {
+                        column: column.name.clone(),
+                    });
+                }
+
+                values.push(Value::Null);
+                offset += width;
+                continue;
+            }
+
             let field = &source[offset..offset + width];
 
             let value = match column.value_type {
                 ValueType::Integer => {
                     let int_bytes: [u8; 4] =
-                        field.try_into().map_err(|_| RowError::InvalidRecordSize {
-                            expected: 4,
-                            actual: field.len(),
+                        field.try_into().map_err(|_| {
+                            RowError::InvalidRecordSize {
+                                expected: 4,
+                                actual: field.len(),
+                            }
                         })?;
 
                     Value::Integer(u32::from_ne_bytes(int_bytes) as i64)
                 }
-                ValueType::Text => Value::Text(read_fixed_text(field)),
+                ValueType::Text => {
+                    Value::Text(read_fixed_text(field))
+                }
                 ValueType::Bool => match field[0] {
                     0 => Value::Bool(false),
                     1 => Value::Bool(true),
@@ -122,7 +140,7 @@ impl Row {
                     return Err(RowError::UnsupportedNull {
                         column: column.name.clone(),
                     });
-                },
+                }
             };
 
             values.push(value);

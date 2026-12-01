@@ -144,10 +144,8 @@ pub(crate) fn evaluate_value(
                 | BinaryOperator::Gt
                 | BinaryOperator::LtEq
                 | BinaryOperator::GtEq => {
-                    let Some(ordering) =
-                        compare_values(&left, &right)?
-                    else {
-                        return Ok(Value::Bool(false));
+                    let Some(ordering) = compare_values(&left, &right)? else {
+                        return Ok(Value::Null);
                     };
 
                     let result = match op {

@@ -31,6 +31,7 @@ mod tests {
                         is_primary_key: true,
                         is_nullable: false,
                         is_unique: false,
+                        foreign_key: None,
                     },
                     ColumnDef {
                         name: "name".into(),
@@ -38,6 +39,7 @@ mod tests {
                         is_primary_key: false,
                         is_nullable: false,
                         is_unique: false,
+                        foreign_key: None,
                     },
                     ColumnDef {
                         name: "active".into(),
@@ -45,6 +47,7 @@ mod tests {
                         is_primary_key: false,
                         is_nullable: true,
                         is_unique: false,
+                        foreign_key: None,
                     },
                 ],
             })]
@@ -71,6 +74,7 @@ mod tests {
             vec![Statement::Select(SelectStmt {
                 columns: vec![SelectItem::Expr(expected_expr)],
                 from: "dual".into(),
+                joins: vec![],
                 where_clause: None,
                 limit: None,
                 order_by: None,

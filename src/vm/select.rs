@@ -88,29 +88,60 @@ pub(crate) fn execute_select(
     }
 
     if let Some(order_by) = &statement.order_by {
+        for combined in &combined_rows {
+            let mut found = false;
+
+            for (table, schema, row) in combined {
+                if table.eq_ignore_ascii_case(&base_entry.schema.name)
+                    && expressions::column_index(
+                    schema,
+                    &order_by.column,
+                )
+                    .is_ok()
+                {
+                    found = true;
+                    break;
+                }
+            }
+
+            if !found {
+                for (table, schema, row) in combined {
+                    let _ = (table, schema, row);
+                }
+
+                return Err(
+                    StatementError::ColumnNotFound.into(),
+                );
+            }
+        }
+
         combined_rows.sort_by(|left, right| {
             let left_value = joined_value(
                 left,
                 &base_entry.schema.name,
                 &order_by.column,
-            );
+            )
+                .map_err(|_| StatementError::ColumnNotFound);
+
             let right_value = joined_value(
                 right,
                 &base_entry.schema.name,
                 &order_by.column,
-            );
+            )
+                .map_err(|_| StatementError::ColumnNotFound);
 
-            let ordering = match (left_value, right_value) {
+            match (left_value, right_value) {
                 (Ok(left), Ok(right)) => {
-                    compare_projected_values(&left, &right)
+                    let ordering =
+                        compare_projected_values(&left, &right);
+
+                    if order_by.descending {
+                        ordering.reverse()
+                    } else {
+                        ordering
+                    }
                 }
                 _ => Ordering::Equal,
-            };
-
-            if order_by.descending {
-                ordering.reverse()
-            } else {
-                ordering
             }
         });
     }
@@ -158,7 +189,13 @@ fn output_column_names(
     for item in &statement.columns {
         match item {
             SelectItem::Wildcard => {
-                columns.push("*".to_string());
+                for column in &base_entry.schema.columns {
+                    columns.push(format!(
+                        "{}.{}",
+                        base_entry.schema.name,
+                        column.name
+                    ));
+                }
             }
             SelectItem::Expr(Expr::Identifier(name)) => {
                 columns.push(name.clone());
@@ -251,18 +288,21 @@ fn evaluate_join_expression(
         }
         Expr::Literal(LiteralValue::Null) => Ok(Value::Null),
         Expr::Identifier(name) => {
-            for (table_name, schema, row) in combined {
-                if let Ok(index) =
-                    expressions::column_index(schema, name)
-                {
-                    let _ =
-                        table_name.eq_ignore_ascii_case(table_name);
+            let mut found = None;
 
-                    return Ok(row.values[index].clone());
+            for (_table_name, schema, row) in combined {
+                if let Ok(index) = expressions::column_index(schema, name) {
+                    if found.is_some() {
+                        return Err(
+                            StatementError::AmbiguousColumn(name.clone()).into(),
+                        );
+                    }
+
+                    found = Some(row.values[index].clone());
                 }
             }
 
-            Err(StatementError::ColumnNotFound)
+            found.ok_or(StatementError::ColumnNotFound.into())
         }
         Expr::QualifiedIdentifier { table, column } => {
             joined_value(combined, table, column)
@@ -307,25 +347,36 @@ fn evaluate_join_expression(
 
             if left == Value::Null || right == Value::Null {
                 return match op {
+                    crate::sql_parser::BinaryOperator::Eq
+                    | crate::sql_parser::BinaryOperator::NotEq => {
+                        Ok(Value::Bool(false))
+                    }
+
                     crate::sql_parser::BinaryOperator::And => {
-                        if left == Value::Bool(false)
-                            || right == Value::Bool(false)
-                        {
+                        if left == Value::Bool(false) || right == Value::Bool(false) {
                             Ok(Value::Bool(false))
                         } else {
                             Ok(Value::Null)
                         }
                     }
+
                     crate::sql_parser::BinaryOperator::Or => {
-                        if left == Value::Bool(true)
-                            || right == Value::Bool(true)
-                        {
+                        if left == Value::Bool(true) || right == Value::Bool(true) {
                             Ok(Value::Bool(true))
                         } else {
                             Ok(Value::Null)
                         }
                     }
-                    _ => Ok(Value::Null),
+
+                    // Relational and arithmetic operations propagate NULL.
+                    crate::sql_parser::BinaryOperator::Lt
+                    | crate::sql_parser::BinaryOperator::Gt
+                    | crate::sql_parser::BinaryOperator::LtEq
+                    | crate::sql_parser::BinaryOperator::GtEq
+                    | crate::sql_parser::BinaryOperator::Plus
+                    | crate::sql_parser::BinaryOperator::Minus
+                    | crate::sql_parser::BinaryOperator::Star
+                    | crate::sql_parser::BinaryOperator::Slash => Ok(Value::Null),
                 };
             }
 

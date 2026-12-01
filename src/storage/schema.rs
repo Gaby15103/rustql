@@ -1,4 +1,4 @@
-use crate::storage::{Row, Value};
+use crate::storage::{MAX_COLUMNS, NULL_BITMAP_SIZE, ROW_SIZE, Row, Value};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RowError {
@@ -8,6 +8,7 @@ pub enum RowError {
     UnsupportedNull { column: String },
     NotNullViolation { column: String },
     IntegerOutOfRange { column: String },
+    TooManyColumns { max: usize },
     InvalidRecordSize { expected: usize, actual: usize },
 }
 
@@ -66,21 +67,31 @@ impl TableSchema {
             });
         }
 
+        if self.columns.len() > MAX_COLUMNS {
+            return Err(RowError::TooManyColumns {
+                max: MAX_COLUMNS,
+            });
+        }
+
         for (column, value) in self.columns.iter().zip(&values) {
             if value == &Value::Null {
-                return Err(if column.nullable {
-                    RowError::UnsupportedNull {
-                        column: column.name.clone(),
-                    }
-                } else {
-                    RowError::NotNullViolation {
-                        column: column.name.clone(),
-                    }
+                if column.nullable {
+                    continue;
+                }
+
+                return Err(RowError::NotNullViolation {
+                    column: column.name.clone(),
                 });
             }
 
             match (&column.value_type, value) {
-                (ValueType::Integer, Value::Integer(_)) => {}
+                (ValueType::Integer, Value::Integer(value)) => {
+                    if u32::try_from(*value).is_err() {
+                        return Err(RowError::IntegerOutOfRange {
+                            column: column.name.clone(),
+                        });
+                    }
+                }
                 (ValueType::Text, Value::Text(text)) => {
                     if let Some(max_length) = column.max_length {
                         if text.len() > max_length {
@@ -103,9 +114,39 @@ impl TableSchema {
         Ok(Row { values })
     }
     pub(crate) fn record_size(&self) -> Result<usize, RowError> {
-        self.columns
-            .iter()
-            .try_fold(0usize, |total, column| Ok(total + column.encoded_width()?))
+        if self.columns.len() > MAX_COLUMNS {
+            return Err(RowError::TooManyColumns {
+                max: MAX_COLUMNS,
+            });
+        }
+
+        let fields_size = self.columns.iter().try_fold(
+            0usize,
+            |total, column| {
+                total
+                    .checked_add(column.encoded_width()?)
+                    .ok_or(RowError::InvalidRecordSize {
+                        expected: ROW_SIZE,
+                        actual: usize::MAX,
+                    })
+            },
+        )?;
+
+        let total_size = NULL_BITMAP_SIZE
+            .checked_add(fields_size)
+            .ok_or(RowError::InvalidRecordSize {
+                expected: ROW_SIZE,
+                actual: usize::MAX,
+            })?;
+
+        if total_size > ROW_SIZE {
+            return Err(RowError::InvalidRecordSize {
+                expected: ROW_SIZE,
+                actual: total_size,
+            });
+        }
+
+        Ok(total_size)
     }
 
     pub fn validate(&self, row: &Row) -> bool {

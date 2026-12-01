@@ -180,3 +180,52 @@ fn unsupported_function_is_rejected() {
         )
     );
 }
+#[test]
+fn nullable_values_round_trip_and_null_comparisons_follow_contract() {
+    let mut test_db = TestDb::new("nullable_value_round_trip");
+
+    test_db
+        .db()
+        .execute(
+            "CREATE TABLE items (
+                id INT PRIMARY KEY,
+                note TEXT NULL
+            )",
+        )
+        .unwrap();
+
+    test_db
+        .db()
+        .execute(
+            "INSERT INTO items VALUES
+                (1, NULL),
+                (2, 'hello')",
+        )
+        .unwrap();
+
+    let result = test_db.query(
+        "SELECT note, note = NULL, note != NULL, note < 'z'
+         FROM items
+         ORDER BY id ASC",
+    );
+
+    assert_eq!(
+        result.rows.into_iter().map(|row| row.values).collect::<Vec<_>>(),
+        vec![
+            vec![
+                Value::Null,
+                Value::Bool(false),
+                Value::Bool(false),
+                Value::Null,
+            ],
+            vec![
+                Value::Text("hello".into()),
+                Value::Bool(false),
+                Value::Bool(false),
+                Value::Bool(true),
+            ],
+        ]
+    );
+
+    test_db.finish();
+}

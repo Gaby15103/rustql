@@ -29,6 +29,7 @@ pub enum StatementError {
     PrimaryKeyMustBeInteger,
     UniqueViolation,
     ForeignKeyViolation(String),
+    AmbiguousColumn(String),
 }
 
 #[derive(Debug)]
@@ -42,10 +43,7 @@ pub enum StorageError {
     PageNotLoaded { page: usize },
     InvalidFlushSize { size: usize, page_size: usize },
     SamePagePair { page: usize },
-    RecordTooLarge {
-        actual: usize,
-        max: usize,
-    },
+    RecordTooLarge { actual: usize, max: usize },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,6 +133,9 @@ impl fmt::Display for StatementError {
             }
             Self::UniqueViolation => write!(f, "UNIQUE constraint failed"),
             Self::ForeignKeyViolation(message) => write!(f, "{message}"),
+            Self::AmbiguousColumn(name) => {
+                write!(f, "ambiguous column name: {name}")
+            }
         }
     }
 }
@@ -184,7 +185,10 @@ impl fmt::Display for StorageError {
                 write!(f, "cannot borrow page {page} twice")
             }
             Self::RecordTooLarge { actual, max } => {
-                write!(f, "record is {actual} bytes; the maximum supported size is {max} bytes")
+                write!(
+                    f,
+                    "record is {actual} bytes; the maximum supported size is {max} bytes"
+                )
             }
         }
     }
@@ -216,6 +220,9 @@ impl fmt::Display for crate::storage::RowError {
             RowError::IntegerOutOfRange { column } => {
                 write!(f, "integer value is out of range for column '{column}'")
             }
+            RowError::TooManyColumns { max } => {
+                write!(f, "table has more than the maximum of {max} columns")
+            },
             RowError::InvalidRecordSize { expected, actual } => {
                 write!(
                     f,
