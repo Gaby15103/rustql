@@ -4,6 +4,7 @@ use crate::StorageError;
 use crate::RustqlError;
 use crate::btree::{LeafNode, set_node_root};
 use crate::storage::{decode_catalog, Catalog, Pager, TableEntry, TableSchema, PAGE_SIZE, encode_catalog};
+use crate::storage::journal::CommitOutcome;
 
 const CATALOG_MAGIC: &[u8; 8] = b"RUSTQL01";
 const CATALOG_VERSION: u16 = 1;
@@ -23,6 +24,8 @@ pub struct Database {
     pub(crate) transaction: Option<TransactionSnapshot>,
     pub(crate) database_path: PathBuf,
     pub(crate) journal_path: PathBuf,
+
+    pub(crate) recovery_required: bool,
 }
 
 impl Database {
@@ -54,12 +57,27 @@ impl Database {
             catalog,
             transaction: None,
             database_path,
-            journal_path
+            journal_path,
+            recovery_required: false,
         })
     }
 
     pub fn is_transaction_active(&self) -> bool {
         self.transaction.is_some()
+    }
+
+    pub(crate) fn ensure_recovered(&mut self) -> Result<(), RustqlError> {
+        if !self.recovery_required {
+            return Ok(());
+        }
+
+        crate::storage::journal::recover(
+            &self.journal_path,
+            &self.database_path,
+        )?;
+
+        self.recovery_required = false;
+        Ok(())
     }
 
     pub fn execute(
@@ -70,6 +88,8 @@ impl Database {
     }
 
     pub fn close(&mut self) -> Result<(), RustqlError> {
+        self.ensure_recovered()?;
+
         if self.transaction.is_some() {
             self.rollback()?;
         }
@@ -122,6 +142,8 @@ impl Database {
             return Err(StatementError::NoActiveTransaction.into());
         }
 
+        self.ensure_recovered()?;
+
         let catalog_page = encode_catalog(&self.catalog)
             .map_err(|error| StorageError::InvalidCatalog(error.message))?;
 
@@ -133,15 +155,24 @@ impl Database {
             self.pager.get_page(page_num)?;
         }
 
-        crate::storage::journal::write_commit(
+        match crate::storage::journal::write_commit(
             &self.journal_path,
             &self.database_path,
             num_pages,
-            &self.pager.pages
-        )?;
-
-        self.transaction = None;
-        Ok(())
+            &self.pager.pages,
+        ) {
+            Ok(CommitOutcome::Committed) => {
+                self.recovery_required = false;
+                self.transaction = None;
+                Ok(())
+            }
+            Ok(CommitOutcome::RecoveryRequired) => {
+                self.recovery_required = true;
+                self.transaction = None;
+                Ok(())
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     pub fn rollback(&mut self) -> Result<(), RustqlError> {

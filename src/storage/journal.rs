@@ -1,3 +1,4 @@
+use std::fs;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -11,6 +12,12 @@ const VERSION: u32 = 1;
 const COMMIT_MARKER: &[u8; 8] = b"COMMIT01";
 const HEADER_SIZE: usize = 8 + 4 + 8;
 const TRAILER_SIZE: usize = 4 + 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CommitOutcome {
+    Committed,
+    RecoveryRequired,
+}
 
 fn invalid_journal(message: &str) -> StorageError {
     StorageError::Io(std::io::Error::new(
@@ -30,12 +37,18 @@ fn checksum(bytes: &[u8]) -> u32 {
     hash
 }
 
+fn temporary_journal_path(journal_path: &Path) -> std::path::PathBuf {
+    let mut temporary = journal_path.as_os_str().to_os_string();
+    temporary.push(".tmp");
+    std::path::PathBuf::from(temporary)
+}
+
 pub(crate) fn write_commit(
     journal_path: &Path,
     database_path: &Path,
     num_pages: usize,
     pages: &[Option<Box<[u8; PAGE_SIZE]>>],
-) -> Result<(), StorageError> {
+) -> Result<CommitOutcome, StorageError> {
     recover(journal_path, database_path)?;
 
     if num_pages == 0 || num_pages > TABLE_MAX_PAGES || num_pages > pages.len() {
@@ -60,21 +73,42 @@ pub(crate) fn write_commit(
 
     let body_checksum = checksum(&body);
 
-    let mut journal = OpenOptions::new()
+    let temporary = temporary_journal_path(journal_path);
+
+    let mut temp_file = OpenOptions::new()
         .create(true)
         .truncate(true)
         .read(true)
         .write(true)
-        .open(journal_path)?;
+        .open(&temporary)?;
 
-    journal.write_all(&body)?;
-    journal.write_all(&body_checksum.to_le_bytes())?;
-    journal.sync_all()?;
+    temp_file.write_all(&body)?;
+    temp_file.write_all(&body_checksum.to_le_bytes())?;
+    temp_file.sync_all()?;
+    drop(temp_file);;
+
+    match fs::remove_file(journal_path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+
+    fs::rename(&temporary, journal_path)?;
+    sync_parent_directory(journal_path)?;
+
+
+    let mut journal = OpenOptions::new()
+        .append(true)
+        .open(journal_path)?;
 
     journal.write_all(COMMIT_MARKER)?;
     journal.sync_all()?;
+    drop(journal);
 
-    recover(journal_path, database_path)
+    match recover(journal_path, database_path) {
+        Ok(()) => Ok(CommitOutcome::Committed),
+        Err(_) => Ok(CommitOutcome::RecoveryRequired),
+    }
 }
 
 pub(crate) fn recover(
@@ -201,5 +235,19 @@ fn clear_journal(journal_path: &Path) -> Result<(), StorageError> {
         .truncate(true)
         .open(journal_path)?;
     journal.sync_all()?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn sync_parent_directory(path: &Path) -> Result<(), StorageError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    File::open(parent)?.sync_all()?;
+    Ok(())
+}
+#[cfg(windows)]
+fn sync_parent_directory(_path: &Path) -> Result<(), StorageError> {
+    // std::fs::File does not provide portable directory syncing on Windows.
+    // The journal file itself is synced; directory-entry durability across
+    // power loss is therefore not guaranteed on this platform by this helper.
     Ok(())
 }

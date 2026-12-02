@@ -24,6 +24,7 @@ pub fn execute_sql(
     let mut results = Vec::with_capacity(statements.len());
 
     for statement in &statements {
+        database.ensure_recovered()?;
         let savepoint = database.transaction_savepoint();
         let implicit_transaction = statement.is_write() && !database.is_transaction_active();
 
