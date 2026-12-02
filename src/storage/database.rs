@@ -49,7 +49,7 @@ impl Database {
         };
 
         if pager.num_pages == 0 {
-            pager.get_page(0);
+            pager.get_page(0)?;
         }
 
         Ok(Self {
@@ -71,13 +71,24 @@ impl Database {
             return Ok(());
         }
 
-        crate::storage::journal::recover(
+        match crate::storage::journal::recover(
             &self.journal_path,
             &self.database_path,
-        )?;
-
-        self.recovery_required = false;
-        Ok(())
+        ) {
+            Ok(true) => {
+                self.transaction = None;
+                self.recovery_required = false;
+                Ok(())
+            }
+            Ok(false) => {
+                if let Some(snapshot) = self.transaction.take() {
+                    self.restore_snapshot(snapshot);
+                }
+                self.recovery_required = false;
+                Ok(())
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     pub fn execute(
@@ -168,7 +179,6 @@ impl Database {
             }
             Ok(CommitOutcome::RecoveryRequired) => {
                 self.recovery_required = true;
-                self.transaction = None;
                 Ok(())
             }
             Err(error) => Err(error.into()),

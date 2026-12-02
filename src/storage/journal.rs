@@ -43,6 +43,7 @@ fn temporary_journal_path(journal_path: &Path) -> std::path::PathBuf {
     std::path::PathBuf::from(temporary)
 }
 
+
 pub(crate) fn write_commit(
     journal_path: &Path,
     database_path: &Path,
@@ -72,7 +73,6 @@ pub(crate) fn write_commit(
     }
 
     let body_checksum = checksum(&body);
-
     let temporary = temporary_journal_path(journal_path);
 
     let mut temp_file = OpenOptions::new()
@@ -85,7 +85,7 @@ pub(crate) fn write_commit(
     temp_file.write_all(&body)?;
     temp_file.write_all(&body_checksum.to_le_bytes())?;
     temp_file.sync_all()?;
-    drop(temp_file);;
+    drop(temp_file);
 
     match fs::remove_file(journal_path) {
         Ok(()) => {}
@@ -101,28 +101,41 @@ pub(crate) fn write_commit(
         .append(true)
         .open(journal_path)?;
 
-    journal.write_all(COMMIT_MARKER)?;
-    journal.sync_all()?;
+    let marker_result = journal
+        .write_all(COMMIT_MARKER)
+        .and_then(|_| journal.sync_all());
+
+    if let Err(marker_error) = marker_result {
+        drop(journal);
+
+        return match recover(journal_path, database_path) {
+            Ok(true) => Ok(CommitOutcome::Committed),
+            Ok(false) => Err(marker_error.into()),
+            Err(error) => Err(error),
+        };
+    }
+
     drop(journal);
 
     match recover(journal_path, database_path) {
-        Ok(()) => Ok(CommitOutcome::Committed),
-        Err(_) => Ok(CommitOutcome::RecoveryRequired),
+        Ok(true) => Ok(CommitOutcome::Committed),
+        Ok(false) => Ok(CommitOutcome::RecoveryRequired),
+        Err(error) => Err(error),
     }
 }
 
 pub(crate) fn recover(
     journal_path: &Path,
     database_path: &Path,
-) -> Result<(), StorageError> {
+) -> Result<bool, StorageError> {
     let mut journal = match File::open(journal_path) {
         Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error.into()),
     };
 
     if journal.metadata()?.len() == 0 {
-        return Ok(());
+        return Ok(false);
     }
 
     let mut bytes = Vec::new();
@@ -132,7 +145,7 @@ pub(crate) fn recover(
         || !bytes.ends_with(COMMIT_MARKER)
     {
         clear_journal(journal_path)?;
-        return Ok(());
+        return Ok(false);
     }
 
     let marker_start = bytes.len() - COMMIT_MARKER.len();
@@ -153,7 +166,8 @@ pub(crate) fn recover(
     }
 
     apply_body(body, database_path)?;
-    clear_journal(journal_path)
+    clear_journal(journal_path)?;
+    Ok(true)
 }
 
 fn apply_body(body: &[u8], database_path: &Path) -> Result<(), StorageError> {
