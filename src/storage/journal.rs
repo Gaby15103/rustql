@@ -2,6 +2,7 @@ use std::fs;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::collections::HashMap;
 
 use crate::StorageError;
 
@@ -48,7 +49,7 @@ pub(crate) fn write_commit(
     journal_path: &Path,
     database_path: &Path,
     num_pages: usize,
-    pages: &[Option<Box<[u8; PAGE_SIZE]>>],
+    pages: &HashMap<usize, Box<[u8; PAGE_SIZE]>>,
 ) -> Result<CommitOutcome, StorageError> {
     recover(journal_path, database_path)?;
 
@@ -63,12 +64,12 @@ pub(crate) fn write_commit(
     body.extend_from_slice(&VERSION.to_le_bytes());
     body.extend_from_slice(&(num_pages as u64).to_le_bytes());
 
-    for (page_num, page) in pages.iter().take(num_pages).enumerate() {
-        let page = page
-            .as_ref()
+    for page_num in 0..num_pages {
+        let page = pages
+            .get(&page_num)
             .ok_or_else(|| invalid_journal("commit is missing a page image"))?;
 
-        body.extend_from_slice(&(page_num as u64).to_le_bytes());
+        body.extend_from_slice(&(page_num as u64).to_leBytes());
         body.extend_from_slice(page.as_ref());
     }
 
@@ -166,7 +167,7 @@ pub(crate) fn recover(
     }
 
     apply_body(body, database_path)?;
-    clear_journal(journal_path)?;
+    let _ = clear_journal(journal_path);
     Ok(true)
 }
 

@@ -2,9 +2,10 @@ use std::io::ErrorKind;
 use crate::StorageError;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::collections::{HashMap};
 
 pub const PAGE_SIZE: usize = 4096;
-pub const TABLE_MAX_PAGES: usize = 400;
+pub const TABLE_MAX_PAGES: usize = 1_048_576;
 
 type Page = Box<[u8; PAGE_SIZE]>;
 
@@ -12,7 +13,7 @@ pub struct Pager {
     pub file: File,
     pub file_length: usize,
     pub num_pages: usize,
-    pub pages: Vec<Option<Page>>,
+    pub pages: HashMap<usize, Page>,
 }
 
 impl Pager {
@@ -44,7 +45,7 @@ impl Pager {
             file,
             file_length,
             num_pages,
-            pages: vec![None; TABLE_MAX_PAGES],
+            pages: HashMap::new(),
         })
     }
     pub fn get_page(&mut self, page_num: usize) -> Result<&mut Page, StorageError> {
@@ -55,7 +56,7 @@ impl Pager {
             });
         }
 
-        if self.pages[page_num].is_none() {
+        if self.pages.contains_key(&page_num) {
             let mut page = Box::new([0u8; PAGE_SIZE]);
             let disk_pages = self.file_length / PAGE_SIZE;
 
@@ -78,15 +79,15 @@ impl Pager {
                 }
             }
 
-            self.pages[page_num] = Some(page);
+            self.pages.insert(page_num, page);
 
             if page_num >= self.num_pages {
                 self.num_pages = page_num + 1;
             }
         }
 
-        self.pages[page_num]
-            .as_mut()
+        self.pages
+            .get_mut(&page_num)
             .ok_or(StorageError::PageNotLoaded { page: page_num })
     }
 
@@ -105,8 +106,8 @@ impl Pager {
             });
         }
 
-        let page = self.pages[page_num]
-            .as_ref()
+        let page = self.pages
+            .get(&page_num)
             .ok_or(StorageError::PageNotLoaded { page: page_num })?;
 
         let offset = (page_num * PAGE_SIZE) as u64;
@@ -145,27 +146,30 @@ impl Pager {
             return Err(StorageError::SamePagePair { page: idx1 });
         }
 
+        if idx1 >= TABLE_MAX_PAGES {
+            return Err(StorageError::PageLimitExceeded {
+                requested: idx1,
+                max_pages: TABLE_MAX_PAGES,
+            });
+        }
+
+        if idx2 >= TABLE_MAX_PAGES {
+            return Err(StorageError::PageLimitExceeded {
+                requested: idx2,
+                max_pages: TABLE_MAX_PAGES,
+            });
+        }
+
         self.get_page(idx1)?;
         self.get_page(idx2)?;
 
-        if idx1 < idx2 {
-            let (left, right) = self.pages.split_at_mut(idx2);
-            let first = left[idx1]
-                .as_mut()
-                .ok_or(StorageError::PageNotLoaded { page: idx1 })?;
-            let second = right[0]
-                .as_mut()
-                .ok_or(StorageError::PageNotLoaded { page: idx2 })?;
-            Ok((first, second))
-        } else {
-            let (left, right) = self.pages.split_at_mut(idx1);
-            let first = right[0]
-                .as_mut()
-                .ok_or(StorageError::PageNotLoaded { page: idx1 })?;
-            let second = left[idx2]
-                .as_mut()
-                .ok_or(StorageError::PageNotLoaded { page: idx2 })?;
-            Ok((first, second))
+        match self.pages.get_disjoint_mut([&idx1, &idx2]) {
+            Some([first, second]) => Ok((first, second)),
+            None => {
+                Err(StorageError::PageNotLoaded {
+                    page: if !self.pages.contains_key(&idx1) { idx1 } else { idx2 },
+                })
+            }
         }
     }
 }

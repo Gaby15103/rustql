@@ -5,6 +5,7 @@ use crate::RustqlError;
 use crate::btree::{LeafNode, set_node_root};
 use crate::storage::{decode_catalog, Catalog, Pager, TableEntry, TableSchema, PAGE_SIZE, encode_catalog};
 use crate::storage::journal::CommitOutcome;
+use std::collections::HashMap;
 
 const CATALOG_MAGIC: &[u8; 8] = b"RUSTQL01";
 const CATALOG_VERSION: u16 = 1;
@@ -14,7 +15,7 @@ pub(crate) struct TransactionSnapshot {
     catalog: Catalog,
     num_pages: usize,
     file_length: usize,
-    pages: Vec<Option<Box<[u8; PAGE_SIZE]>>>,
+    pages: HashMap<usize, Box<[u8; PAGE_SIZE]>>,
 }
 
 pub struct Database {
@@ -110,17 +111,11 @@ impl Database {
     }
 
     fn snapshot(&self) -> TransactionSnapshot {
-        let mut pages = vec![None; crate::storage::TABLE_MAX_PAGES];
-
-        for (page_num, page) in self.pager.pages.iter().enumerate() {
-            pages[page_num] = page.clone();
-        }
-
         TransactionSnapshot {
             catalog: self.catalog.clone(),
             num_pages: self.pager.num_pages,
             file_length: self.pager.file_length,
-            pages,
+            pages: self.pager.pages.clone(),
         }
     }
 
