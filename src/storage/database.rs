@@ -1,4 +1,4 @@
-use std::path::{PathBuf, Path};
+use std::path::PathBuf;
 use crate::StatementError;
 use crate::StorageError;
 use crate::RustqlError;

@@ -64,12 +64,15 @@ pub(crate) fn write_commit(
     body.extend_from_slice(&VERSION.to_le_bytes());
     body.extend_from_slice(&(num_pages as u64).to_le_bytes());
 
-    for page_num in 0..num_pages {
+    let mut page_numbers: Vec<usize> = pages.keys().copied().collect();
+    page_numbers.sort_unstable();
+
+    for page_num in page_numbers {
         let page = pages
             .get(&page_num)
             .ok_or_else(|| invalid_journal("commit is missing a page image"))?;
 
-        body.extend_from_slice(&(page_num as u64).to_leBytes());
+        body.extend_from_slice(&(page_num as u64).to_le_bytes());
         body.extend_from_slice(page.as_ref());
     }
 

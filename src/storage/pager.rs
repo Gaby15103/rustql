@@ -56,7 +56,7 @@ impl Pager {
             });
         }
 
-        if self.pages.contains_key(&page_num) {
+        if !self.pages.contains_key(&page_num) {
             let mut page = Box::new([0u8; PAGE_SIZE]);
             let disk_pages = self.file_length / PAGE_SIZE;
 
@@ -164,13 +164,12 @@ impl Pager {
         self.get_page(idx2)?;
 
         match self.pages.get_disjoint_mut([&idx1, &idx2]) {
-            Some([first, second]) => Ok((first, second)),
-            None => {
-                Err(StorageError::PageNotLoaded {
-                    page: if !self.pages.contains_key(&idx1) { idx1 } else { idx2 },
-                })
-            }
+            [Some(first), Some(second)] => Ok((first, second)),
+            [None, _] => Err(StorageError::PageNotLoaded { page: idx1 }),
+            [_, None] => Err(StorageError::PageNotLoaded { page: idx2 }),
         }
+
+
     }
 }
 
