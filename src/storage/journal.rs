@@ -12,7 +12,7 @@ use super::{PAGE_SIZE, TABLE_MAX_PAGES};
 const MAGIC: &[u8; 8] = b"RUSTWAL1";
 const VERSION: u32 = 1;
 const COMMIT_MARKER: &[u8; 8] = b"COMMIT01";
-const HEADER_SIZE: usize = 8 + 4 + 8;
+const HEADER_SIZE: usize = 8 + 4 + 8 + 8;
 const TRAILER_SIZE: usize = 4 + 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -212,8 +212,8 @@ fn apply_body(body: &[u8], database_path: &Path) -> Result<(), StorageError> {
 
     let version = u32::from_le_bytes(
         body[8..12]
-            .try_into()
-            .map_err(|_| invalid_journal("invalid journal version"))?,
+        .try_into()
+        .map_err(|_| invalid_journal("invalid journal version"))?,
     );
     if version != VERSION {
         return Err(invalid_journal("unsupported journal version"));
@@ -221,8 +221,8 @@ fn apply_body(body: &[u8], database_path: &Path) -> Result<(), StorageError> {
 
     let num_pages_u64 = u64::from_le_bytes(
         body[12..20]
-            .try_into()
-            .map_err(|_| invalid_journal("invalid journal page count"))?,
+        .try_into()
+        .map_err(|_| invalid_journal("invalid journal page count"))?,
     );
     let num_pages = usize::try_from(num_pages_u64)
         .map_err(|_| invalid_journal("journal page count is too large"))?;
@@ -231,11 +231,25 @@ fn apply_body(body: &[u8], database_path: &Path) -> Result<(), StorageError> {
         return Err(invalid_journal("journal page count is out of range"));
     }
 
+    let entry_count_u64 = u64::from_le_bytes(
+        body[20..28]
+        .try_into()
+        .map_err(|_| invalid_journal("invalid journal entry count"))?,
+    );
+    let entry_count = usize::try_from(entry_count_u64)
+        .map_err(|_| invalid_journal("journal entry count is too large"))?;
+
+    if entry_count > num_pages {
+        return Err(invalid_journal(
+            "journal entry count exceeds database page count",
+        ));
+    }
+
     let expected_len = HEADER_SIZE
         .checked_add(
-            num_pages
-                .checked_mul(8 + PAGE_SIZE)
-                .ok_or_else(|| invalid_journal("journal size overflow"))?,
+            entry_count
+            .checked_mul(8 + PAGE_SIZE)
+            .ok_or_else(|| invalid_journal("journal size overflow"))?,
         )
         .ok_or_else(|| invalid_journal("journal size overflow"))?;
 
@@ -250,21 +264,29 @@ fn apply_body(body: &[u8], database_path: &Path) -> Result<(), StorageError> {
         .open(database_path)?;
 
     let mut offset = HEADER_SIZE;
+    let mut previous_page_num = None;
 
-    for expected_page_num in 0..num_pages {
+    for _ in 0..entry_count {
         let page_num_u64 = u64::from_le_bytes(
             body[offset..offset + 8]
-                .try_into()
-                .map_err(|_| invalid_journal("invalid page number in journal"))?,
+            .try_into()
+            .map_err(|_| invalid_journal("invalid page number in journal"))?,
         );
         offset += 8;
 
         let page_num = usize::try_from(page_num_u64)
             .map_err(|_| invalid_journal("journal page number is too large"))?;
 
-        if page_num != expected_page_num {
+        if page_num >= num_pages {
+            return Err(invalid_journal(
+                "journal page is outside database page range",
+            ));
+        }
+
+        if previous_page_num.is_some_and(|previous| page_num <= previous) {
             return Err(invalid_journal("journal pages are not in order"));
         }
+        previous_page_num = Some(page_num);
 
         let page_end = offset + PAGE_SIZE;
         database.seek(SeekFrom::Start((page_num * PAGE_SIZE) as u64))?;
@@ -274,6 +296,7 @@ fn apply_body(body: &[u8], database_path: &Path) -> Result<(), StorageError> {
 
     database.set_len((num_pages * PAGE_SIZE) as u64)?;
     database.sync_all()?;
+
     Ok(())
 }
 

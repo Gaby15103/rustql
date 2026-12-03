@@ -1,4 +1,3 @@
-// src/lib.rs
 pub mod btree;
 pub mod compiler;
 pub mod error;
