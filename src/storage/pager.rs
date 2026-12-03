@@ -2,18 +2,19 @@ use std::io::ErrorKind;
 use crate::StorageError;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::collections::{HashMap};
+use std::collections::{HashMap, HashSet};
 
 pub const PAGE_SIZE: usize = 4096;
 pub const TABLE_MAX_PAGES: usize = 1_048_576;
 
-type Page = Box<[u8; PAGE_SIZE]>;
+pub type Page = Box<[u8; PAGE_SIZE]>;
 
 pub struct Pager {
     pub file: File,
     pub file_length: usize,
     pub num_pages: usize,
     pub pages: HashMap<usize, Page>,
+    pub(crate) dirty_pages: HashSet<usize>,
 }
 
 impl Pager {
@@ -46,6 +47,7 @@ impl Pager {
             file_length,
             num_pages,
             pages: HashMap::new(),
+            dirty_pages: HashSet::new(),
         })
     }
     pub fn get_page(&mut self, page_num: usize) -> Result<&mut Page, StorageError> {
@@ -85,6 +87,8 @@ impl Pager {
                 self.num_pages = page_num + 1;
             }
         }
+
+        self.dirty_pages.insert(page_num);
 
         self.pages
             .get_mut(&page_num)
@@ -160,15 +164,13 @@ impl Pager {
             });
         }
 
-        self.get_page(idx1)?;
-        self.get_page(idx2)?;
+        let [first, second] = self.pages.get_disjoint_mut([&idx1, &idx2]);
 
-        match self.pages.get_disjoint_mut([&idx1, &idx2]) {
-            [Some(first), Some(second)] => Ok((first, second)),
-            [None, _] => Err(StorageError::PageNotLoaded { page: idx1 }),
-            [_, None] => Err(StorageError::PageNotLoaded { page: idx2 }),
+        match (first, second) {
+            (Some(first), Some(second)) => Ok((first, second)),
+            (None, _) => Err(StorageError::PageNotLoaded { page: idx1 }),
+            (_, None) => Err(StorageError::PageNotLoaded { page: idx2 }),
         }
-
 
     }
 }

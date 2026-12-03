@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 use crate::StatementError;
 use crate::StorageError;
@@ -16,6 +17,7 @@ pub(crate) struct TransactionSnapshot {
     num_pages: usize,
     file_length: usize,
     pages: HashMap<usize, Box<[u8; PAGE_SIZE]>>,
+    dirty_pages: HashSet<usize>
 }
 
 pub struct Database {
@@ -52,6 +54,8 @@ impl Database {
         if pager.num_pages == 0 {
             pager.get_page(0)?;
         }
+
+        pager.dirty_pages.clear();
 
         Ok(Self {
             pager,
@@ -116,6 +120,7 @@ impl Database {
             num_pages: self.pager.num_pages,
             file_length: self.pager.file_length,
             pages: self.pager.pages.clone(),
+            dirty_pages: self.pager.dirty_pages.clone(),
         }
     }
 
@@ -124,6 +129,7 @@ impl Database {
         self.pager.num_pages = snapshot.num_pages;
         self.pager.file_length = snapshot.file_length;
         self.pager.pages = snapshot.pages;
+        self.pager.dirty_pages = snapshot.dirty_pages;
     }
 
     pub(crate) fn transaction_savepoint(&self) -> TransactionSnapshot {
@@ -157,17 +163,15 @@ impl Database {
 
         let num_pages = self.pager.num_pages;
 
-        for page_num in 0..num_pages {
-            self.pager.get_page(page_num)?;
-        }
-
         match crate::storage::journal::write_commit(
             &self.journal_path,
             &self.database_path,
             num_pages,
             &self.pager.pages,
+            &self.pager.dirty_pages,
         ) {
             Ok(CommitOutcome::Committed) => {
+                self.pager.dirty_pages.clear();
                 self.recovery_required = false;
                 self.transaction = None;
                 Ok(())

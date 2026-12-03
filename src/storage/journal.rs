@@ -2,7 +2,8 @@ use std::fs;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use crate::storage::pager::Page;
 
 use crate::StorageError;
 
@@ -48,29 +49,48 @@ fn temporary_journal_path(journal_path: &Path) -> std::path::PathBuf {
 pub(crate) fn write_commit(
     journal_path: &Path,
     database_path: &Path,
-    num_pages: usize,
-    pages: &HashMap<usize, Box<[u8; PAGE_SIZE]>>,
+    database_num_pages: usize,
+    pages: &HashMap<usize, Page>,
+    dirty_pages: &HashSet<usize>,
 ) -> Result<CommitOutcome, StorageError> {
     recover(journal_path, database_path)?;
 
-    if num_pages == 0 || num_pages > TABLE_MAX_PAGES || num_pages > pages.len() {
-        return Err(invalid_journal("invalid page count in commit"));
+    if database_num_pages == 0 || database_num_pages > TABLE_MAX_PAGES {
+        return Err(invalid_journal("invalid database page count"));
     }
 
-    let mut body = Vec::with_capacity(
-        HEADER_SIZE + num_pages * (8 + PAGE_SIZE),
-    );
+    let mut page_numbers: Vec<usize> = dirty_pages.iter().copied().collect();
+    page_numbers.sort_unstable();
+
+    if page_numbers
+        .iter()
+        .any(|page_num| *page_num >= database_num_pages)
+    {
+        return Err(invalid_journal(
+            "dirty page is outside database page range",
+        ));
+    }
+
+    let entry_count = page_numbers.len();
+
+    let body_capacity = HEADER_SIZE
+        .checked_add(
+            entry_count
+            .checked_mul(8 + PAGE_SIZE)
+            .ok_or_else(|| invalid_journal("journal size overflow"))?,
+        )
+        .ok_or_else(|| invalid_journal("journal size overflow"))?;
+    
+    let mut body = Vec::with_capacity(body_capacity);
     body.extend_from_slice(MAGIC);
     body.extend_from_slice(&VERSION.to_le_bytes());
-    body.extend_from_slice(&(num_pages as u64).to_le_bytes());
-
-    let mut page_numbers: Vec<usize> = pages.keys().copied().collect();
-    page_numbers.sort_unstable();
+    body.extend_from_slice(&(database_num_pages as u64).to_le_bytes());
+    body.extend_from_slice(&(entry_count as u64).to_le_bytes());
 
     for page_num in page_numbers {
         let page = pages
             .get(&page_num)
-            .ok_or_else(|| invalid_journal("commit is missing a page image"))?;
+            .ok_or_else(|| invalid_journal("dirty page is not loaded"))?;
 
         body.extend_from_slice(&(page_num as u64).to_le_bytes());
         body.extend_from_slice(page.as_ref());
@@ -100,14 +120,13 @@ pub(crate) fn write_commit(
     fs::rename(&temporary, journal_path)?;
     sync_parent_directory(journal_path)?;
 
-
     let mut journal = OpenOptions::new()
         .append(true)
         .open(journal_path)?;
 
     let marker_result = journal
         .write_all(COMMIT_MARKER)
-        .and_then(|_| journal.sync_all());
+        .and_then(|()| journal.sync_all());
 
     if let Err(marker_error) = marker_result {
         drop(journal);
@@ -115,7 +134,12 @@ pub(crate) fn write_commit(
         return match recover(journal_path, database_path) {
             Ok(true) => Ok(CommitOutcome::Committed),
             Ok(false) => Err(marker_error.into()),
-            Err(error) => Err(error),
+            Err(StorageError::Io(error))
+                if error.kind() == std::io::ErrorKind::InvalidData =>
+                {
+                    Err(StorageError::Io(error))
+                }
+            Err(_) => Ok(CommitOutcome::RecoveryRequired),
         };
     }
 
@@ -123,8 +147,15 @@ pub(crate) fn write_commit(
 
     match recover(journal_path, database_path) {
         Ok(true) => Ok(CommitOutcome::Committed),
-        Ok(false) => Ok(CommitOutcome::RecoveryRequired),
-        Err(error) => Err(error),
+        Ok(false) => Err(invalid_journal(
+            "commit marker missing after successful sync",
+        )),
+        Err(StorageError::Io(error))
+            if error.kind() == std::io::ErrorKind::InvalidData =>
+            {
+                Err(StorageError::Io(error))
+            }
+        Err(_) => Ok(CommitOutcome::RecoveryRequired),
     }
 }
 
