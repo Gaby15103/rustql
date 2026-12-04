@@ -125,6 +125,27 @@ impl eframe::App for RustqlStudioApp {
                 ui.label("Database file:");
                 ui.text_edit_singleline(&mut self.database_path);
 
+                if ui.button("Browse...").clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Database", &["db"])
+                        .pick_file()
+                    {
+                        self.database_path = path.display().to_string();
+                        self.open_database(); // Optionally auto-connect on pick
+                    }
+                }
+
+                if ui.button("New...").clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Database", &["db"])
+                        .set_file_name("database.db")
+                        .save_file()
+                    {
+                        self.database_path = path.display().to_string();
+                        self.open_database();
+                    }
+                }
+
                 if ui.button("Open / create").clicked() {
                     self.open_database();
                 }
