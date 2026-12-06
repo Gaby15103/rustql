@@ -26,6 +26,7 @@ pub(crate) fn execute_create_table(
     }
 
     let mut primary_key_index = None;
+    let mut auto_increment_index = None;
     let mut columns = Vec::with_capacity(statement.columns.len());
 
     for (index, column) in statement.columns.iter().enumerate() {
@@ -41,10 +42,22 @@ pub(crate) fn execute_create_table(
             primary_key_index = Some(index);
         }
 
+        if column.auto_increment {
+            if auto_increment_index.is_some()
+                || !column.is_primary_key
+                || column.data_type != crate::sql_parser::DataType::Int
+            {
+                return Err(StatementError::InvalidRow.into());
+            }
+            auto_increment_index = Some(index);
+        }
+
         let value_type = match column.data_type {
             crate::sql_parser::DataType::Int => ValueType::Integer,
             crate::sql_parser::DataType::Text => ValueType::Text,
             crate::sql_parser::DataType::Bool => ValueType::Bool,
+            crate::sql_parser::DataType::Email => ValueType::Email,
+            crate::sql_parser::DataType::Uuid => ValueType::Uuid,
         };
 
         let foreign_key = if let Some(reference) = &column.foreign_key {
@@ -81,10 +94,13 @@ pub(crate) fn execute_create_table(
             value_type,
             max_length: match column.data_type {
                 crate::sql_parser::DataType::Text => Some(255),
+                crate::sql_parser::DataType::Email => Some(255),
+                crate::sql_parser::DataType::Uuid => Some(36),
                 _ => None,
             },
             nullable: column.is_nullable && !column.is_primary_key,
             unique: column.is_unique || column.is_primary_key,
+            auto_increment: column.auto_increment,
             foreign_key,
         });
     }
@@ -93,6 +109,7 @@ pub(crate) fn execute_create_table(
         name: statement.table.clone(),
         columns,
         primary_key_index,
+        auto_increment_next: auto_increment_index.map(|_| 1),
     };
 
     match database.create_table(schema) {
@@ -115,15 +132,38 @@ pub(crate) fn execute_insert(
         .ok_or(StatementError::TableNotFound)?
         .clone();
 
+    let mut final_rows = read_table_rows(database, &entry)?;
+    let mut next_auto_increment = entry.schema.auto_increment_next;
+    let auto_increment_index = entry
+        .schema
+        .columns
+        .iter()
+        .position(|column| column.auto_increment);
     let new_rows = statement
         .values
         .iter()
         .map(|values| {
-            bind_insert_row(&entry.schema, statement.columns.as_deref(), values)
+            let row = bind_insert_row(
+                &entry.schema,
+                statement.columns.as_deref(),
+                values,
+                next_auto_increment,
+            )?;
+            if let Some(index) = auto_increment_index {
+                let Value::Integer(value) = &row.values[index] else {
+                    return Err(StatementError::InvalidRow);
+                };
+                let value = u64::try_from(*value).map_err(|_| StatementError::InvalidRow)?;
+                if next_auto_increment.is_some_and(|next| value >= next) {
+                    next_auto_increment = Some(
+                        value.checked_add(1).ok_or(StatementError::InvalidRow)?,
+                    );
+                }
+            }
+            Ok(row)
         })
         .collect::<Result<Vec<_>, StatementError>>()?;
 
-    let mut final_rows = read_table_rows(database, &entry)?;
     final_rows.extend(new_rows.iter().cloned());
 
     validate_table_constraints(&final_rows, &entry.schema)?;
@@ -131,6 +171,9 @@ pub(crate) fn execute_insert(
 
     for row in &new_rows {
         insert_row(database, &entry, row)?;
+    }
+    if let Some(updated) = database.catalog.get_mut(&entry.schema.name) {
+        updated.schema.auto_increment_next = next_auto_increment;
     }
 
     Ok(())
@@ -200,7 +243,7 @@ pub(crate) fn execute_update(
         *row = entry
             .schema
             .make_row(row.values.clone())
-            .map_err(|_| StatementError::InvalidRow)?;
+            .map_err(map_row_error)?;
     }
 
     validate_table_constraints(&proposed_rows, &entry.schema)?;
@@ -266,6 +309,7 @@ fn bind_insert_row(
     schema: &TableSchema,
     requested_columns: Option<&[String]>,
     parsed_values: &[crate::sql_parser::Expr],
+    next_auto_increment: Option<u64>,
 ) -> Result<Row, StatementError> {
     fn literal_value(
         expression: &crate::sql_parser::Expr,
@@ -283,6 +327,13 @@ fn bind_insert_row(
             crate::sql_parser::Expr::Literal(
                 crate::sql_parser::LiteralValue::Null,
             ) => Ok(Value::Null),
+            crate::sql_parser::Expr::FunctionCall { name, args } => {
+                let values = args
+                    .iter()
+                    .map(literal_value)
+                    .collect::<Result<Vec<_>, _>>()?;
+                crate::functions::invoke(name, &values)
+            }
             _ => Err(StatementError::UnsupportedExpression),
         }
     }
@@ -321,9 +372,30 @@ fn bind_insert_row(
         }
     }
 
-    schema
-        .make_row(ordered)
-        .map_err(|_| StatementError::InvalidRow)
+    if let Some(index) = schema
+        .columns
+        .iter()
+        .position(|column| column.auto_increment)
+    {
+        if ordered[index] == Value::Null {
+            let value = next_auto_increment.ok_or(StatementError::InvalidRow)?;
+            let value = u32::try_from(value).map_err(|_| StatementError::InvalidRow)?;
+            ordered[index] = Value::Integer(i64::from(value));
+        }
+    }
+
+    schema.make_row(ordered).map_err(map_row_error)
+}
+
+fn map_row_error(error: crate::storage::RowError) -> StatementError {
+    match error {
+        crate::storage::RowError::NotNullViolation { .. } => {
+            StatementError::NotNullViolation
+        }
+        crate::storage::RowError::InvalidEmail { .. } => StatementError::InvalidEmail,
+        crate::storage::RowError::InvalidUuid { .. } => StatementError::InvalidUuid,
+        _ => StatementError::InvalidRow,
+    }
 }
 
 fn insert_row(
@@ -470,12 +542,7 @@ fn validate_table_constraints(
 
     for row in rows {
         schema.make_row(row.values.clone()).map_err(|error| {
-            match error {
-                crate::storage::RowError::NotNullViolation { .. } => {
-                    StatementError::NotNullViolation
-                }
-                _ => StatementError::InvalidRow,
-            }
+            map_row_error(error)
         })?;
 
         let key = match row.values.get(primary_key_index) {

@@ -9,6 +9,11 @@ export const databaseApi = {
   readPage: (table: string, offset: number, limit: number) =>
     invoke<TablePage>("read_table_page", { table, offset, limit }),
   execute: (sql: string) => invoke<QueryOutput>("execute_sql", { sql }),
+  configureFunction: (name: string, operation: string) =>
+    invoke<{ name: string; operation: string }>("configure_sql_function", {
+      name,
+      operation,
+    }),
 };
 
 const RUSTQL_KEYWORDS = new Set([

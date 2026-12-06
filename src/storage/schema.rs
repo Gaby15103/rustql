@@ -5,6 +5,8 @@ pub enum RowError {
     WrongColumnCount { expected: usize, actual: usize },
     TypeMismatch { column: String },
     TextTooLong { column: String, max_length: usize },
+    InvalidEmail { column: String },
+    InvalidUuid { column: String },
     UnsupportedNull { column: String },
     NotNullViolation { column: String },
     IntegerOutOfRange { column: String },
@@ -17,7 +19,49 @@ pub enum ValueType {
     Integer,
     Text,
     Bool,
+    Email,
+    Uuid,
     Null,
+}
+
+fn is_valid_email(value: &str) -> bool {
+    let Some((local, domain)) = value.split_once('@') else {
+        return false;
+    };
+    if local.is_empty()
+        || domain.is_empty()
+        || local.len() > 64
+        || value.len() > 255
+        || value.chars().any(char::is_whitespace)
+        || domain.contains('@')
+    {
+        return false;
+    }
+
+    let Some((_, suffix)) = domain.rsplit_once('.') else {
+        return false;
+    };
+    !suffix.is_empty()
+        && domain.split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .chars()
+                    .all(|character| character.is_ascii_alphanumeric() || character == '-')
+        })
+}
+
+fn is_valid_uuid(value: &str) -> bool {
+    if value.len() != 36
+        || ![8, 13, 18, 23].iter().all(|index| value.as_bytes()[*index] == b'-')
+    {
+        return false;
+    }
+    value
+        .bytes()
+        .enumerate()
+        .all(|(index, byte)| [8, 13, 18, 23].contains(&index) || byte.is_ascii_hexdigit())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +77,7 @@ pub struct Column {
     pub max_length: Option<usize>,
     pub nullable: bool,
     pub unique: bool,
+    pub auto_increment: bool,
     pub foreign_key: Option<ForeignKey>,
 }
 
@@ -43,6 +88,11 @@ impl Column {
             ValueType::Text => self.max_length.ok_or_else(|| RowError::TypeMismatch {
                 column: self.name.clone(),
             }),
+            ValueType::Email | ValueType::Uuid => {
+                self.max_length.ok_or_else(|| RowError::TypeMismatch {
+                    column: self.name.clone(),
+                })
+            }
             ValueType::Bool => Ok(1),
             ValueType::Null => Err(RowError::UnsupportedNull {
                 column: self.name.clone(),
@@ -56,6 +106,7 @@ pub struct TableSchema {
     pub name: String,
     pub columns: Vec<Column>,
     pub primary_key_index: Option<usize>,
+    pub auto_increment_next: Option<u64>,
 }
 
 impl TableSchema {
@@ -92,7 +143,10 @@ impl TableSchema {
                         });
                     }
                 }
-                (ValueType::Text, Value::Text(text)) => {
+                (
+                    ValueType::Text | ValueType::Email | ValueType::Uuid,
+                    Value::Text(text),
+                ) => {
                     if let Some(max_length) = column.max_length {
                         if text.len() > max_length {
                             return Err(RowError::TextTooLong {
@@ -101,7 +155,21 @@ impl TableSchema {
                             });
                         }
                     }
+                    match column.value_type {
+                        ValueType::Email if !is_valid_email(text) => {
+                            return Err(RowError::InvalidEmail {
+                                column: column.name.clone(),
+                            });
+                        }
+                        ValueType::Uuid if !is_valid_uuid(text) => {
+                            return Err(RowError::InvalidUuid {
+                                column: column.name.clone(),
+                            });
+                        }
+                        _ => {}
+                    }
                 }
+
                 (ValueType::Bool, Value::Bool(_)) => {}
                 _ => {
                     return Err(RowError::TypeMismatch {

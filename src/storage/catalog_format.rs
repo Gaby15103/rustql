@@ -3,7 +3,10 @@ use std::error::Error;
 use std::fmt;
 
 const MAGIC: &[u8; 8] = b"RUSTQL01";
-const VERSION: u16 = 1;
+pub const FORMAT_VERSION: u16 = 4;
+pub(crate) const PREVIOUS_FORMAT_VERSION: u16 = 2;
+pub(crate) const AUTO_INCREMENT_FORMAT_VERSION: u16 = 3;
+pub(crate) const LEGACY_FORMAT_VERSION: u16 = 1;
 const NO_PRIMARY_KEY: u16 = u16::MAX;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,7 +33,7 @@ pub fn encode(catalog: &Catalog) -> Result<[u8; PAGE_SIZE], CatalogFormatError> 
     let mut bytes = Vec::with_capacity(PAGE_SIZE);
 
     bytes.extend_from_slice(MAGIC);
-    bytes.extend_from_slice(&VERSION.to_le_bytes());
+    bytes.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
 
     let names = catalog.names();
 
@@ -68,7 +71,9 @@ pub fn encode(catalog: &Catalog) -> Result<[u8; PAGE_SIZE], CatalogFormatError> 
                 write_u32(&mut bytes, 0)?;
             }
 
-            let flags = u8::from(column.nullable) | (u8::from(column.unique) << 1);
+            let flags = u8::from(column.nullable)
+                | (u8::from(column.unique) << 1)
+                | (u8::from(column.auto_increment) << 2);
             write_u8(&mut bytes, flags)?;
             match &column.foreign_key {
                 Some(foreign_key) => {
@@ -85,7 +90,11 @@ pub fn encode(catalog: &Catalog) -> Result<[u8; PAGE_SIZE], CatalogFormatError> 
             .primary_key_index
             .and_then(|index| u16::try_from(index).ok())
             .unwrap_or(NO_PRIMARY_KEY);
-        write_u16(&mut bytes, primary_key);
+        write_u16(&mut bytes, primary_key)?;
+        write_u64(
+            &mut bytes,
+            entry.schema.auto_increment_next.unwrap_or(0),
+        )?;
     }
 
     if bytes.len() > PAGE_SIZE {
@@ -101,12 +110,22 @@ pub fn encode(catalog: &Catalog) -> Result<[u8; PAGE_SIZE], CatalogFormatError> 
 }
 
 pub fn decode(page: &[u8; PAGE_SIZE]) -> Result<Catalog, CatalogFormatError> {
+    decode_versioned(page).map(|(_, catalog)| catalog)
+}
+
+pub fn decode_versioned(
+    page: &[u8; PAGE_SIZE],
+) -> Result<(u16, Catalog), CatalogFormatError> {
     let mut reader = Reader::new(page);
 
     reader.expect_bytes(MAGIC, "invalid database format")?;
 
     let version = reader.read_u16()?;
-    if version != VERSION {
+    if version != LEGACY_FORMAT_VERSION
+        && version != PREVIOUS_FORMAT_VERSION
+        && version != AUTO_INCREMENT_FORMAT_VERSION
+        && version != FORMAT_VERSION
+    {
         return Err(CatalogFormatError::new(format!(
             "unsupported catalog format version {version}"
         )));
@@ -115,13 +134,14 @@ pub fn decode(page: &[u8; PAGE_SIZE]) -> Result<Catalog, CatalogFormatError> {
     let table_count = reader.read_u32()? as usize;
     let catalog = Catalog::new();
 
-    decode_tables(reader, catalog, table_count)
+    decode_tables(reader, catalog, table_count, version).map(|catalog| (version, catalog))
 }
 
 fn decode_tables(
     mut reader: Reader<'_>,
     mut catalog: Catalog,
     table_count: usize,
+    version: u16,
 ) -> Result<Catalog, CatalogFormatError> {
     for _ in 0..table_count {
         let table_name = reader.read_string("table name")?;
@@ -148,7 +168,12 @@ fn decode_tables(
                 _ => return Err(CatalogFormatError::new("invalid stored foreign-key flag")),
             };
 
-            if flags & !0b11 != 0 {
+            let allowed_flags = if version >= AUTO_INCREMENT_FORMAT_VERSION {
+                0b111
+            } else {
+                0b11
+            };
+            if flags & !allowed_flags != 0 {
                 return Err(CatalogFormatError::new(
                     "invalid stored column constraint flags",
                 ));
@@ -159,6 +184,8 @@ fn decode_tables(
                 1 => ValueType::Text,
                 2 => ValueType::Bool,
                 3 => ValueType::Null,
+                4 if version >= FORMAT_VERSION => ValueType::Email,
+                5 if version >= FORMAT_VERSION => ValueType::Uuid,
                 _ => {
                     return Err(CatalogFormatError::new("invalid stored column value type"));
                 }
@@ -167,7 +194,10 @@ fn decode_tables(
             columns.push(Column {
                 name: column_name,
                 value_type,
-                max_length: if value_type == ValueType::Text {
+                max_length: if matches!(
+                    value_type,
+                    ValueType::Text | ValueType::Email | ValueType::Uuid
+                ) {
                     if max_length == 0 {
                         None
                     } else {
@@ -178,6 +208,7 @@ fn decode_tables(
                 },
                 nullable: flags & 0b01 != 0,
                 unique: flags & 0b10 != 0,
+                auto_increment: flags & 0b100 != 0,
                 foreign_key,
             });
         }
@@ -188,6 +219,34 @@ fn decode_tables(
         } else {
             Some(primary_key as usize)
         };
+        let auto_increment_next = if version >= AUTO_INCREMENT_FORMAT_VERSION {
+            match reader.read_u64()? {
+                0 => None,
+                next => Some(next),
+            }
+        } else {
+            None
+        };
+
+        let auto_increment_columns = columns
+            .iter()
+            .enumerate()
+            .filter(|(_, column)| column.auto_increment)
+            .collect::<Vec<_>>();
+        let invalid_auto_increment = match auto_increment_columns.as_slice() {
+            [] => auto_increment_next.is_some(),
+            [(index, column)] => {
+                auto_increment_next.is_none()
+                    || primary_key_index != Some(*index)
+                    || column.value_type != ValueType::Integer
+            }
+            _ => true,
+        };
+        if invalid_auto_increment {
+            return Err(CatalogFormatError::new(
+                "invalid stored auto-increment metadata",
+            ));
+        }
 
         if let Some(index) = primary_key_index {
             if index >= columns.len() {
@@ -202,6 +261,7 @@ fn decode_tables(
             name: name.clone(),
             columns,
             primary_key_index,
+            auto_increment_next,
         };
 
         catalog
@@ -224,6 +284,8 @@ fn value_type_id(value_type: ValueType) -> u8 {
         ValueType::Text => 1,
         ValueType::Bool => 2,
         ValueType::Null => 3,
+        ValueType::Email => 4,
+        ValueType::Uuid => 5,
     }
 }
 

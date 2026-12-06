@@ -171,14 +171,12 @@ fn unsupported_function_is_rejected() {
 
     let error = db.db().execute("SELECT ABS(id) FROM items").unwrap_err();
 
-    assert!(
-        matches!(
-            error,
-            rustql::RustqlError::Statement(
-                rustql::StatementError::UnsupportedExpression
-            )
-        )
-    );
+    assert!(matches!(
+        error,
+        rustql::RustqlError::Statement(
+            rustql::StatementError::UnknownScalarFunction(name)
+        ) if name == "ABS"
+    ));
 }
 #[test]
 fn nullable_values_round_trip_and_null_comparisons_follow_contract() {
@@ -228,4 +226,178 @@ fn nullable_values_round_trip_and_null_comparisons_follow_contract() {
     );
 
     test_db.finish();
+}
+
+#[test]
+fn aggregates_grouping_having_and_like_work_together() {
+    let mut db = TestDb::new("aggregates_grouping_having_like");
+    db.db()
+        .execute(
+            "CREATE TABLE scores (
+                id INT PRIMARY KEY,
+                team TEXT NOT NULL
+            )",
+        )
+        .unwrap();
+    db.db()
+        .execute(
+            "INSERT INTO scores VALUES
+                (1, 'blue'),
+                (2, 'blue'),
+                (3, 'red')",
+        )
+        .unwrap();
+
+    let query = db.query(
+        "SELECT team, COUNT(*) AS members, SUM(id), AVG(id), MIN(id), MAX(id)
+         FROM scores
+         WHERE team LIKE 'bl%'
+         GROUP BY team
+         HAVING COUNT(*) > 1
+         ORDER BY team",
+    );
+    assert_eq!(
+        query.rows.into_iter().map(|row| row.values).collect::<Vec<_>>(),
+        vec![vec![
+            Value::Text("blue".into()),
+            Value::Integer(2),
+            Value::Integer(3),
+            Value::Integer(1),
+            Value::Integer(1),
+            Value::Integer(2),
+        ]]
+    );
+
+    let not_like = db.query(
+        "SELECT id FROM scores
+         WHERE team NOT LIKE 'bl%' AND id > 2",
+    );
+    assert_eq!(
+        not_like.rows[0].values,
+        vec![Value::Integer(3)],
+    );
+}
+
+#[test]
+fn count_star_returns_zero_for_empty_input() {
+    let mut db = TestDb::new("count_star_empty_input");
+    db.db()
+        .execute("CREATE TABLE items (id INT PRIMARY KEY)")
+        .unwrap();
+    let query = db.query("SELECT COUNT(*) FROM items");
+    assert_eq!(query.rows[0].values, vec![Value::Integer(0)]);
+}
+
+#[test]
+fn auto_increment_primary_key_generates_persistent_non_reused_ids() {
+    let mut db = TestDb::new("auto_increment_primary_key");
+    db.db()
+        .execute(
+            "CREATE TABLE users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                email VARCHAR NOT NULL
+            )",
+        )
+        .unwrap();
+    db.db()
+        .execute("INSERT INTO users (email) VALUES ('a@example.test'), ('b@example.test')")
+        .unwrap();
+    db.db().execute("DELETE FROM users WHERE id = 2").unwrap();
+    db.db()
+        .execute("INSERT INTO users (email) VALUES ('c@example.test')")
+        .unwrap();
+
+    let query = db.query("SELECT id, email FROM users ORDER BY id");
+    assert_eq!(
+        query.rows.into_iter().map(|row| row.values).collect::<Vec<_>>(),
+        vec![
+            vec![Value::Integer(1), Value::Text("a@example.test".into())],
+            vec![Value::Integer(3), Value::Text("c@example.test".into())],
+        ]
+    );
+}
+
+#[test]
+fn email_uuid_types_validate_and_uuid_function_can_generate_values() {
+    let mut db = TestDb::new("email_uuid_types");
+    db.db()
+        .execute(
+            "CREATE TABLE accounts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                email EMAIL NOT NULL,
+                token UUID NOT NULL
+            )",
+        )
+        .unwrap();
+    db.db()
+        .execute(
+            "INSERT INTO accounts (email, token)
+             VALUES (UPPER('ada@example.com'), UUID())",
+        )
+        .unwrap();
+
+    let query = db.query("SELECT id, email, token FROM accounts");
+    assert_eq!(query.rows.len(), 1);
+    assert_eq!(query.rows[0].values[0], Value::Integer(1));
+    assert_eq!(
+        query.rows[0].values[1],
+        Value::Text("ADA@EXAMPLE.COM".into()),
+    );
+    let Value::Text(token) = &query.rows[0].values[2] else {
+        panic!("UUID() should return text");
+    };
+    assert_eq!(token.len(), 36);
+    assert!(token.chars().all(|character| {
+        character.is_ascii_hexdigit() || character == '-'
+    }));
+
+    let error = db
+        .db()
+        .execute(
+            "INSERT INTO accounts (email, token)
+             VALUES ('not-an-email', 'not-a-uuid')",
+        )
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        rustql::RustqlError::Statement(rustql::StatementError::InvalidEmail)
+    ));
+    let error = db
+        .db()
+        .execute(
+            "INSERT INTO accounts (email, token)
+             VALUES ('valid@example.com', 'not-a-uuid')",
+        )
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        rustql::RustqlError::Statement(rustql::StatementError::InvalidUuid)
+    ));
+}
+
+#[test]
+fn registered_scalar_functions_are_available_in_sql() {
+    rustql::functions::register_scalar_function(
+        "TEST_ADD_SUFFIX",
+        |arguments| match arguments {
+            [Value::Text(value)] => Ok(Value::Text(format!("{value}-ok"))),
+            _ => Err("TEST_ADD_SUFFIX expects one text argument".to_owned()),
+        },
+    )
+    .unwrap();
+
+    let mut db = TestDb::new("registered_scalar_functions");
+    db.db()
+        .execute("CREATE TABLE items (id INT PRIMARY KEY, label TEXT)")
+        .unwrap();
+    db.db()
+        .execute("INSERT INTO items VALUES (1, 'rustql')")
+        .unwrap();
+    let query = db.query(
+        "SELECT TEST_ADD_SUFFIX(label) FROM items WHERE LENGTH(label) = 6",
+    );
+    assert_eq!(
+        query.rows[0].values,
+        vec![Value::Text("rustql-ok".into())],
+    );
 }

@@ -136,6 +136,13 @@ impl Parser {
 
         self.expect_keyword(Keyword::From)?;
         let from = self.expect_identifier()?;
+        let from_alias = if self.consume_keyword(Keyword::As) {
+            Some(self.expect_identifier()?)
+        } else if let Token::Identifier(_) = self.peek() {
+            Some(self.expect_identifier()?)
+        } else {
+            None
+        };
 
         let mut joins = Vec::new();
 
@@ -153,11 +160,19 @@ impl Parser {
             };
 
             let table = self.expect_identifier()?;
+            let alias = if self.consume_keyword(Keyword::As) {
+                Some(self.expect_identifier()?)
+            } else if let Token::Identifier(_) = self.peek() {
+                Some(self.expect_identifier()?)
+            } else {
+                None
+            };
             self.expect_keyword(Keyword::On)?;
 
             joins.push(JoinClause {
                 join_type,
                 table,
+                alias,
                 on: self.parse_expr(0)?,
             });
         }
@@ -168,9 +183,26 @@ impl Parser {
             None
         };
 
+        let group_by = if self.consume_keyword(Keyword::Group) {
+            self.expect_keyword(Keyword::By)?;
+            let mut expressions = vec![self.parse_expr(0)?];
+            while self.consume_token(&Token::Comma) {
+                expressions.push(self.parse_expr(0)?);
+            }
+            expressions
+        } else {
+            Vec::new()
+        };
+
+        let having = if self.consume_keyword(Keyword::Having) {
+            Some(self.parse_expr(0)?)
+        } else {
+            None
+        };
+
         let order_by = if self.consume_keyword(Keyword::Order) {
             self.expect_keyword(Keyword::By)?;
-            let column = self.expect_identifier()?;
+            let expression = self.parse_expr(0)?;
 
             let descending = if self.consume_keyword(Keyword::Desc) {
                 true
@@ -179,7 +211,10 @@ impl Parser {
                 false
             };
 
-            Some(OrderBy { column, descending })
+            Some(OrderBy {
+                expression,
+                descending,
+            })
         } else {
             None
         };
@@ -196,8 +231,11 @@ impl Parser {
         Ok(SelectStmt {
             columns,
             from,
+            from_alias,
             joins,
             where_clause,
+            group_by,
+            having,
             limit,
             order_by,
         })
@@ -269,12 +307,19 @@ impl Parser {
                 Token::Keyword(Keyword::Int) => DataType::Int,
                 Token::Keyword(Keyword::Text) => DataType::Text,
                 Token::Keyword(Keyword::Bool) => DataType::Bool,
+                Token::Identifier(type_name) if type_name.eq_ignore_ascii_case("EMAIL") => {
+                    DataType::Email
+                }
+                Token::Identifier(type_name) if type_name.eq_ignore_ascii_case("UUID") => {
+                    DataType::Uuid
+                }
                 other => return Err(format!("Expected column data type, found {:?}", other)),
             };
 
             let mut is_primary_key = false;
             let mut is_nullable = true;
             let mut is_unique = false;
+            let mut auto_increment = false;
             let mut foreign_key = None;
 
             // Parse optional column constraints in any order
@@ -290,6 +335,11 @@ impl Parser {
                     is_nullable = true;
                 } else if self.consume_keyword(Keyword::Unique) {
                     is_unique = true;
+                } else if self.consume_keyword(Keyword::AutoIncrement) {
+                    if auto_increment {
+                        return Err("AUTOINCREMENT may only be specified once".into());
+                    }
+                    auto_increment = true;
                 } else if self.consume_keyword(Keyword::References) {
                     if foreign_key.is_some() {
                         return Err("a column may have only one REFERENCES constraint".into());
@@ -313,6 +363,7 @@ impl Parser {
                 is_primary_key,
                 is_nullable,
                 is_unique,
+                auto_increment,
                 foreign_key,
             });
 
@@ -459,11 +510,34 @@ impl Parser {
             other => return Err(format!("Unexpected token in expression: {:?}", other)),
         };
 
-        while let Some((op, l_bp, r_bp)) = infix_binding_power(self.peek()) {
+        loop {
+            if matches!(self.peek(), Token::Keyword(Keyword::Not))
+                && matches!(self.peek_nth(1), Token::Keyword(Keyword::Like))
+            {
+                if 7 < min_bp {
+                    break;
+                }
+                self.advance();
+                self.advance();
+                let rhs = self.parse_expr(8)?;
+                lhs = Expr::UnaryOp {
+                    op: UnaryOperator::Not,
+                    expr: Box::new(Expr::BinaryOp {
+                        left: Box::new(lhs),
+                        op: BinaryOperator::Like,
+                        right: Box::new(rhs),
+                    }),
+                };
+                continue;
+            }
+
+            let Some((op, l_bp, r_bp)) = infix_binding_power(self.peek()) else {
+                break;
+            };
             if l_bp < min_bp {
                 break;
             }
-            self.advance(); // consume operator token
+            self.advance();
             let rhs = self.parse_expr(r_bp)?;
             lhs = Expr::BinaryOp {
                 left: Box::new(lhs),
@@ -511,6 +585,7 @@ fn infix_binding_power(tok: &Token) -> Option<(BinaryOperator, u8, u8)> {
         Token::Gt => Some((BinaryOperator::Gt, 7, 8)),
         Token::LtEq => Some((BinaryOperator::LtEq, 7, 8)),
         Token::GtEq => Some((BinaryOperator::GtEq, 7, 8)),
+        Token::Keyword(Keyword::Like) => Some((BinaryOperator::Like, 7, 8)),
         Token::Plus => Some((BinaryOperator::Plus, 9, 10)),
         Token::Minus => Some((BinaryOperator::Minus, 9, 10)),
         Token::Star => Some((BinaryOperator::Star, 11, 12)),

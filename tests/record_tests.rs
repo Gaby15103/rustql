@@ -17,6 +17,7 @@ fn schema() -> TableSchema {
                 max_length: None,
                 nullable: false,
                 unique: true,
+                auto_increment: false,
                 foreign_key: None,
             },
             Column {
@@ -25,10 +26,12 @@ fn schema() -> TableSchema {
                 max_length: Some(20),
                 nullable: true,
                 unique: false,
+                auto_increment: false,
                 foreign_key: None,
             },
         ],
         primary_key_index: Some(0),
+        auto_increment_next: None,
     }
 }
 

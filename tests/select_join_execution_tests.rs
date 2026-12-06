@@ -90,4 +90,30 @@ fn order_by_qualified_join_column() {
         &unmatched_user.values[3..],
         &[Value::Null, Value::Null],
     );
+
+    let aliased = db.query(
+        "SELECT u.name, t.name
+         FROM users AS u
+         JOIN teams t ON u.team_id = t.id
+         WHERE t.name LIKE 'B%'",
+    );
+    assert_eq!(
+        aliased.rows[0].values,
+        vec![Value::Text("Ada".into()), Value::Text("Blue".into())],
+    );
+
+    let ordered_by_joined_column = db.query(
+        "SELECT users.name
+         FROM users
+         JOIN teams ON users.team_id = teams.id
+         ORDER BY teams.name DESC",
+    );
+    assert_eq!(
+        ordered_by_joined_column
+            .rows
+            .into_iter()
+            .map(|row| row.values[0].clone())
+            .collect::<Vec<_>>(),
+        vec![Value::Text("Grace".into()), Value::Text("Ada".into())],
+    );
 }

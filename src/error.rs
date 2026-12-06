@@ -31,6 +31,10 @@ pub enum StatementError {
     UniqueViolation,
     ForeignKeyViolation(String),
     AmbiguousColumn(String),
+    InvalidEmail,
+    InvalidUuid,
+    UnknownScalarFunction(String),
+    ScalarFunctionError(String),
     TransactionAlreadyActive,
     NoActiveTransaction,
     JournalCorrupted,
@@ -152,6 +156,14 @@ impl fmt::Display for StatementError {
             Self::AmbiguousColumn(name) => {
                 write!(f, "ambiguous column name: {name}")
             }
+            Self::InvalidEmail => write!(f, "invalid email address"),
+            Self::InvalidUuid => write!(f, "invalid UUID"),
+            Self::UnknownScalarFunction(name) => {
+                write!(f, "unknown scalar function: {name}")
+            }
+            Self::ScalarFunctionError(message) => {
+                write!(f, "scalar function failed: {message}")
+            }
             Self::TransactionAlreadyActive => write!(f, "transaction already active"),
             Self::NoActiveTransaction => write!(f, "no active transaction"),
             Self::JournalCorrupted => write!(f, ""),
@@ -256,6 +268,12 @@ impl fmt::Display for crate::storage::RowError {
                     f,
                     "text in column '{column}' exceeds the maximum length of {max_length}"
                 )
+            }
+            RowError::InvalidEmail { column } => {
+                write!(f, "invalid email value for column '{column}'")
+            }
+            RowError::InvalidUuid { column } => {
+                write!(f, "invalid UUID value for column '{column}'")
             }
             RowError::UnsupportedNull { column } => {
                 write!(f, "NULL is not supported for column '{column}'")

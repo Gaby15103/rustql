@@ -19,6 +19,10 @@ impl Catalog {
         self.tables.get(name)
     }
 
+    pub fn get_mut(&mut self, name: &str) -> Option<&mut TableEntry> {
+        self.tables.get_mut(&name.to_ascii_lowercase())
+    }
+
     pub fn insert(&mut self, name: String, mut entry: TableEntry) -> Result<(), CatalogError> {
         let key = name.to_ascii_lowercase();
 

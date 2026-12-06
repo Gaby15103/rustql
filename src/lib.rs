@@ -1,12 +1,14 @@
 pub mod btree;
 pub mod compiler;
 pub mod error;
+pub mod functions;
 pub mod meta;
 pub mod repl;
 pub mod sql_parser;
 pub mod storage;
 pub mod vm;
 pub use error::*;
+pub use functions::register_scalar_function;
 
 pub fn execute_sql(
     database: &mut storage::Database,

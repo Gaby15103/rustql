@@ -73,6 +73,8 @@ fn print_schema(schema: &TableSchema) {
             ValueType::Integer => "INT",
             ValueType::Text => "TEXT",
             ValueType::Bool => "BOOL",
+            ValueType::Email => "EMAIL",
+            ValueType::Uuid => "UUID",
             ValueType::Null => "NULL",
         };
 

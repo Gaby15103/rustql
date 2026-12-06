@@ -4,7 +4,8 @@ use crate::storage::{RowError, TableSchema, ValueType};
 pub const NULL_BITMAP_SIZE: usize = 64;
 pub const MAX_COLUMNS: usize = NULL_BITMAP_SIZE * 8;
 pub const RECORD_DATA_SIZE: usize = 4 + 255 + 255;
-pub const ROW_SIZE: usize = 4 + 255 + 255;
+pub const ROW_SIZE_V1: usize = RECORD_DATA_SIZE;
+pub const ROW_SIZE: usize = NULL_BITMAP_SIZE + RECORD_DATA_SIZE;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Value {
@@ -124,7 +125,7 @@ impl Row {
 
                     Value::Integer(u32::from_ne_bytes(int_bytes) as i64)
                 }
-                ValueType::Text => {
+                ValueType::Text | ValueType::Email | ValueType::Uuid => {
                     Value::Text(read_fixed_text(field))
                 }
                 ValueType::Bool => match field[0] {

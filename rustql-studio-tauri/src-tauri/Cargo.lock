@@ -2578,6 +2578,9 @@ dependencies = [
 [[package]]
 name = "rustql"
 version = "0.1.0"
+dependencies = [
+ "uuid",
+]
 
 [[package]]
 name = "rustql-studio-tauri"

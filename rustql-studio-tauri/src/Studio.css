@@ -138,3 +138,22 @@
 .grid-context-menu button { text-align: left; border: 0; border-radius: 3px; background: transparent; }
 .grid-context-menu button:hover { background: #353d49; }
 .query-no-rows { padding: 24px !important; color: var(--muted); text-align: center; }
+
+.extension-modal { width: min(760px, calc(100vw - 40px)); }
+.extension-content { padding: 18px 24px; overflow: auto; }
+.extension-content h3 { margin: 18px 0 7px; color: #d7dee8; font-size: 13px; }
+.extension-content h3:first-child { margin-top: 0; }
+.extension-content > p { margin: 0 0 12px; color: #91a0b5; font-size: 12px; line-height: 1.5; }
+.extension-content .dialog-field { margin: 12px 0; }
+.extension-content .dialog-field select { min-height: 40px; padding: 0 10px; color: #dde3eb; background: #11161d; border: 1px solid #303744; border-radius: 5px; }
+.extension-template { display: flex; flex-direction: column; gap: 5px; margin: 12px 0; padding: 10px 12px; border: 1px solid #303744; border-radius: 5px; background: #151a21; }
+.extension-template strong, .extension-example, .extension-list code, .extension-builtins code { color: #8bc7ad; font: 12px "Cascadia Code", "Consolas", monospace; }
+.extension-template span, .extension-muted { color: #91a0b5; font-size: 11px; }
+.extension-list { display: flex; flex-direction: column; gap: 6px; margin: 8px 0; padding: 0; list-style: none; }
+.extension-list li, .extension-builtins > div { display: flex; justify-content: space-between; gap: 16px; padding: 8px 10px; border: 1px solid #2a303b; border-radius: 4px; background: #151a21; }
+.extension-list li span, .extension-builtins span { color: #91a0b5; font-size: 11px; }
+.extension-builtins { display: flex; flex-direction: column; gap: 5px; }
+.extension-builtins > div { align-items: center; }
+.extension-builtins code { color: #c9a7f5; }
+.extension-example { margin: 12px 0 2px; padding: 12px; overflow: auto; border: 1px solid #303744; border-radius: 5px; background: #11161d; line-height: 1.6; white-space: pre; }
+.extension-error { margin: 8px 0 12px; }

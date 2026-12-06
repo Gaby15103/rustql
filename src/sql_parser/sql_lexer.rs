@@ -112,9 +112,15 @@ impl Lexer {
             "NULL" => Token::Keyword(Keyword::Null),
             "ORDER" => Token::Keyword(Keyword::Order),
             "BY" => Token::Keyword(Keyword::By),
+            "GROUP" => Token::Keyword(Keyword::Group),
+            "HAVING" => Token::Keyword(Keyword::Having),
+            "LIKE" => Token::Keyword(Keyword::Like),
             "ASC" => Token::Keyword(Keyword::Asc),
             "DESC" => Token::Keyword(Keyword::Desc),
             "UNIQUE" => Token::Keyword(Keyword::Unique),
+            "AUTOINCREMENT" | "AUTO_INCREMENT" => {
+                Token::Keyword(Keyword::AutoIncrement)
+            }
             "REFERENCES" => Token::Keyword(Keyword::References),
             "INNER" => Token::Keyword(Keyword::Inner),
             "LEFT" => Token::Keyword(Keyword::Left),

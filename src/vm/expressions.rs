@@ -98,6 +98,7 @@ pub(crate) fn evaluate_value(
                 (UnaryOperator::Not, Value::Bool(value)) => {
                     Ok(Value::Bool(!value))
                 }
+                (UnaryOperator::Not, Value::Null) => Ok(Value::Null),
                 (UnaryOperator::Minus, Value::Integer(value)) => value
                     .checked_neg()
                     .map(Value::Integer)
@@ -166,6 +167,13 @@ pub(crate) fn evaluate_value(
 
                     Ok(Value::Bool(result))
                 }
+                BinaryOperator::Like => match (left, right) {
+                    (Value::Text(value), Value::Text(pattern)) => {
+                        Ok(Value::Bool(like_matches(&value, &pattern)))
+                    }
+                    (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
+                    _ => Err(StatementError::UnsupportedExpression),
+                },
                 BinaryOperator::Plus
                 | BinaryOperator::Minus
                 | BinaryOperator::Star
@@ -200,10 +208,47 @@ pub(crate) fn evaluate_value(
                 }
             }
         }
-        Expr::FunctionCall { .. } => {
-            Err(StatementError::UnsupportedExpression)
+        Expr::FunctionCall { name, args } => {
+            let arguments = args
+                .iter()
+                .map(|argument| evaluate_value(argument, row, schema))
+                .collect::<Result<Vec<_>, _>>()?;
+            crate::functions::invoke(name, &arguments)
         }
     }
+}
+
+pub(crate) fn like_matches(value: &str, pattern: &str) -> bool {
+    let value = value.chars().collect::<Vec<_>>();
+    let pattern = pattern.chars().collect::<Vec<_>>();
+    let mut previous = vec![false; value.len() + 1];
+    previous[0] = true;
+
+    for token in pattern {
+        let mut current = vec![false; value.len() + 1];
+        match token {
+            '%' => {
+                current[0] = previous[0];
+                for index in 1..=value.len() {
+                    current[index] = previous[index] || current[index - 1];
+                }
+            }
+            '_' => {
+                for index in 1..=value.len() {
+                    current[index] = previous[index - 1];
+                }
+            }
+            literal => {
+                for index in 1..=value.len() {
+                    current[index] =
+                        previous[index - 1] && value[index - 1] == literal;
+                }
+            }
+        }
+        previous = current;
+    }
+
+    previous[value.len()]
 }
 
 pub(crate) fn compare_values(

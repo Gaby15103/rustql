@@ -77,9 +77,13 @@ pub enum Keyword {
     Null,
     Order,
     By,
+    Group,
+    Having,
+    Like,
     Asc,
     Desc,
     Unique,
+    AutoIncrement,
     References,
     Inner,
     Left,
@@ -108,6 +112,7 @@ pub enum Statement {
 pub struct JoinClause {
     pub join_type: JoinType,
     pub table: String,
+    pub alias: Option<String>,
     pub on: Expr,
 }
 
@@ -121,8 +126,11 @@ pub enum JoinType {
 pub struct SelectStmt {
     pub columns: Vec<SelectItem>,
     pub from: String,
+    pub from_alias: Option<String>,
     pub joins: Vec<JoinClause>,
     pub where_clause: Option<Expr>,
+    pub group_by: Vec<Expr>,
+    pub having: Option<Expr>,
     pub limit: Option<usize>,
     pub order_by: Option<OrderBy>,
 }
@@ -156,6 +164,7 @@ pub struct ColumnDef {
     pub is_primary_key: bool,
     pub is_nullable: bool,
     pub is_unique: bool,
+    pub auto_increment: bool,
     pub foreign_key: Option<ForeignKeyDef>,
 }
 
@@ -170,6 +179,8 @@ pub enum DataType {
     Int,
     Text,
     Bool,
+    Email,
+    Uuid,
 }
 
 #[derive(Debug, PartialEq, Clone)]
@@ -237,6 +248,7 @@ pub enum BinaryOperator {
     Gt,    // >
     LtEq,  // <=
     GtEq,  // >=
+    Like,
     And,   // AND
     Or,    // OR
     Plus,  // +
@@ -253,7 +265,7 @@ pub enum UnaryOperator {
 
 #[derive(Debug, PartialEq, Clone)]
 pub struct OrderBy {
-    pub column: String,
+    pub expression: Expr,
     pub descending: bool,
 }
 impl Statement {

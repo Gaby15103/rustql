@@ -6,6 +6,7 @@ type Props = {
   onCreateDatabase: () => void;
   onCloseDatabase: () => void;
   onNewQuery: () => void;
+  onConfigureSql: () => void;
 };
 
 export function AppHeader({
@@ -16,6 +17,7 @@ export function AppHeader({
   onCreateDatabase,
   onCloseDatabase,
   onNewQuery,
+  onConfigureSql,
 }: Props) {
   return (
     <header className="topbar">
@@ -35,6 +37,7 @@ export function AppHeader({
           <button disabled={busy} onClick={onCloseDatabase}>Close</button>
         )}
         <button onClick={onNewQuery}>＋ New query</button>
+        <button onClick={onConfigureSql}>SQL extensions</button>
       </div>
     </header>
   );

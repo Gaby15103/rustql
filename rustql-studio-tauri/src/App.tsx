@@ -8,6 +8,7 @@ import { DatabaseDialog } from "./components/DatabaseDialog";
 import { Explorer } from "./components/Explorer";
 import { SqlEditor } from "./components/SqlEditor";
 import { QueryResults } from "./components/QueryResults";
+import { SqlExtensionsDialog } from "./components/SqlExtensionsDialog";
 import { databaseApi, insertRowsInTransaction } from "./services/database";
 import {
   readRecentDatabases,
@@ -20,6 +21,11 @@ import type {
   TableInfo,
   TablePage,
 } from "./types/database";
+import {
+  readSqlFunctions,
+  saveSqlFunction,
+  type SqlFunctionConfig,
+} from "./services/sqlExtensions";
 
 const PAGE_SIZE = 50;
 type DialogMode = "open" | "create" | null;
@@ -52,6 +58,9 @@ export default function App() {
   const [recents, setRecents] = useState<RecentDatabase[]>(() =>
     readRecentDatabases(),
   );
+  const [sqlFunctions, setSqlFunctions] = useState<SqlFunctionConfig[]>([]);
+  const [showSqlExtensions, setShowSqlExtensions] = useState(false);
+  const [sqlExtensionsReady, setSqlExtensionsReady] = useState(false);
   const [explorerWidth, setExplorerWidth] = useState(252);
   const resizeStart = useRef<{
     pointerX: number;
@@ -267,6 +276,22 @@ export default function App() {
   useEffect(() => {
     const handler = () => newQuery();
     window.addEventListener("rustql:new-query", handler);
+    void (async () => {
+      await Promise.resolve();
+      const savedFunctions = readSqlFunctions();
+      setSqlFunctions(savedFunctions);
+      try {
+        for (const fn of savedFunctions) {
+          await databaseApi.configureFunction(fn.name, fn.operation);
+        }
+      } catch (reason) {
+        setError(`Could not restore SQL extensions: ${String(reason)}`);
+      }
+    })()
+      .catch((reason) => {
+        setError(`Could not read SQL extension settings: ${String(reason)}`);
+      })
+      .finally(() => setSqlExtensionsReady(true));
     void databaseApi
       .currentPath()
       .then(async (currentPath) => {
@@ -282,6 +307,22 @@ export default function App() {
     return () => window.removeEventListener("rustql:new-query", handler);
   }, [loadPage]);
 
+  async function configureSqlFunction(name: string, operation: string) {
+    const savedConfig = { name, operation };
+    const configured = await databaseApi.configureFunction(name, operation);
+    try {
+      const next = saveSqlFunction(savedConfig);
+      setSqlFunctions(next);
+    } catch (reason) {
+      setSqlFunctions((current) => [...current, configured]);
+      throw new Error(
+        `Function registered for this session, but could not save its setting: ${String(reason)}`,
+        { cause: reason },
+      );
+    }
+    setStatus(`Registered SQL function ${configured.name}().`);
+  }
+
   const fileName = path.split(/[\\/]/).pop() || "No database";
 
   return (
@@ -294,6 +335,7 @@ export default function App() {
         onCreateDatabase={() => setDialog("create")}
         onCloseDatabase={() => void closeDatabase()}
         onNewQuery={newQuery}
+        onConfigureSql={() => setShowSqlExtensions(true)}
       />
 
       <div
@@ -335,7 +377,7 @@ export default function App() {
               className={`tab ${activeQueryId === null ? "active" : ""}`}
               onClick={() => setActiveQueryId(null)}
             >
-              ▤　{selectedTable || "Table"}
+              ▤ {selectedTable || "Table"}
             </button>
             {queryTabs.map((tab) => (
               <button
@@ -343,7 +385,7 @@ export default function App() {
                 className={`tab query-tab ${activeQueryId === tab.id ? "active" : ""}`}
                 onClick={() => setActiveQueryId(tab.id)}
               >
-                ›_　{tab.title}
+                ›_ {tab.title}
                 <span
                   className="tab-close"
                   role="button"
@@ -378,7 +420,7 @@ export default function App() {
               <DataGrid
                 key={selectedTable}
                 page={page}
-                busy={busy}
+                busy={busy || !sqlExtensionsReady}
                 offset={offset}
                 filter={filter}
                 selectedRow={selectedRow}
@@ -443,7 +485,7 @@ export default function App() {
 
       <footer className="statusbar">
         <span className={path ? "connected" : "disconnected"}>
-          ●　{path ? "Connected" : "Disconnected"}
+          ● {path ? "Connected" : "Disconnected"}
         </span>
         <span>{fileName}</span>
         <span>Read / write</span>
@@ -464,6 +506,14 @@ export default function App() {
           onOpen={openDatabase}
           onCreate={() => setDialog("create")}
           onOpenPicker={() => setDialog("open")}
+        />
+      )}
+      {showSqlExtensions && (
+        <SqlExtensionsDialog
+          functions={sqlFunctions}
+          busy={busy}
+          onClose={() => setShowSqlExtensions(false)}
+          onRegister={configureSqlFunction}
         />
       )}
     </main>

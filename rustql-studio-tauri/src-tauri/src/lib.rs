@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Mutex;
 
 use rustql::btree::Cursor;
@@ -9,6 +10,7 @@ use tauri::State;
 #[derive(Default)]
 struct StudioState {
   session: Mutex<Option<Session>>,
+  configured_functions: Mutex<HashSet<String>>,
 }
 
 struct Session {
@@ -31,6 +33,7 @@ struct ColumnInfo {
   nullable: bool,
   unique: bool,
   primary_key: bool,
+  auto_increment: bool,
   foreign_key: Option<String>,
 }
 
@@ -82,6 +85,77 @@ struct QueryOutput {
   message: String,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FunctionInfo {
+  name: String,
+  operation: String,
+}
+
+fn configured_scalar(
+  operation: &str,
+  arguments: &[Value],
+) -> Result<Value, String> {
+  match operation {
+    "email_domain" => match arguments {
+      [Value::Text(email)] => email
+        .rsplit_once('@')
+        .map(|(_, domain)| Value::Text(domain.to_owned()))
+        .ok_or_else(|| "expected an email address".to_owned()),
+      [Value::Null] => Ok(Value::Null),
+      _ => Err("expected one text argument".to_owned()),
+    },
+    "lower" | "upper" | "trim" | "reverse" => match arguments {
+      [Value::Text(value)] => Ok(Value::Text(match operation {
+        "lower" => value.to_lowercase(),
+        "upper" => value.to_uppercase(),
+        "trim" => value.trim().to_owned(),
+        "reverse" => value.chars().rev().collect(),
+        _ => unreachable!(),
+      })),
+      [Value::Null] => Ok(Value::Null),
+      _ => Err("expected one text argument".to_owned()),
+    },
+    "concat" => {
+      let [Value::Text(left), Value::Text(right)] = arguments else {
+        return Err("expected two non-NULL text arguments".to_owned());
+      };
+      Ok(Value::Text(format!("{left}{right}")))
+    }
+    _ => Err("unsupported configured function operation".to_owned()),
+  }
+}
+
+#[tauri::command]
+fn configure_sql_function(
+  state: State<'_, StudioState>,
+  name: String,
+  operation: String,
+) -> Result<FunctionInfo, String> {
+  let name = name.trim().to_ascii_uppercase();
+  if !matches!(
+    operation.as_str(),
+    "email_domain" | "lower" | "upper" | "trim" | "reverse" | "concat"
+  ) {
+    return Err("Choose a supported function template.".to_owned());
+  }
+  let mut configured = state
+    .configured_functions
+    .lock()
+    .map_err(|_| "SQL function configuration lock was poisoned.".to_owned())?;
+  if configured.contains(&name) {
+    return Err(format!("SQL function `{name}` is already configured."));
+  }
+
+  let function_operation = operation.clone();
+  rustql::register_scalar_function(&name, move |arguments| {
+    configured_scalar(&function_operation, arguments)
+  })?;
+  configured.insert(name.clone());
+
+  Ok(FunctionInfo { name, operation })
+}
+
 fn schema_columns(schema: &TableSchema) -> Vec<ColumnInfo> {
   schema
   .columns
@@ -94,6 +168,7 @@ fn schema_columns(schema: &TableSchema) -> Vec<ColumnInfo> {
     nullable: column.nullable,
     unique: column.unique,
     primary_key: schema.primary_key_index == Some(index),
+    auto_increment: column.auto_increment,
     foreign_key: column
     .foreign_key
     .as_ref()
@@ -310,7 +385,31 @@ pub fn run() {
       list_tables,
       read_table_page,
       execute_sql,
+      configure_sql_function,
     ])
     .run(tauri::generate_context!())
     .expect("error while running RustQL Studio");
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn configured_function_templates_apply_expected_operations() {
+    assert_eq!(
+      configured_scalar("email_domain", &[Value::Text("a@example.test".into())])
+        .unwrap(),
+      Value::Text("example.test".into())
+    );
+    assert_eq!(
+      configured_scalar(
+        "concat",
+        &[Value::Text("rust".into()), Value::Text("ql".into())]
+      )
+      .unwrap(),
+      Value::Text("rustql".into())
+    );
+    assert!(configured_scalar("concat", &[Value::Text("only one".into())]).is_err());
+  }
 }
