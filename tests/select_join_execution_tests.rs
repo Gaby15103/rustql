@@ -1,6 +1,6 @@
 mod common;
 use common::TestDb;
-use rustql::storage::{Database, Value};
+use rustql::storage::Value;
 use rustql::vm::StatementResult;
 
 #[test]
@@ -34,7 +34,8 @@ fn order_by_qualified_join_column() {
     db.db().execute(
         "INSERT INTO users VALUES
             (1, 1, 'Ada'),
-            (2, 2, 'Grace')",
+            (2, 2, 'Grace'),
+            (3, 99, 'Lin')",
     )
         .unwrap();
 
@@ -55,5 +56,38 @@ fn order_by_qualified_join_column() {
     assert_eq!(
         query.rows[0].values,
         vec![Value::Text("Ada".into())]
+    );
+
+    let joined = db
+        .query(
+            "SELECT *
+             FROM users
+             LEFT JOIN teams ON users.team_id = teams.id",
+        );
+
+    assert_eq!(
+        joined.columns,
+        vec![
+            "users.id",
+            "users.team_id",
+            "users.name",
+            "teams.id",
+            "teams.name",
+        ],
+    );
+    assert!(
+        joined
+            .rows
+            .iter()
+            .all(|row| row.values.len() == joined.columns.len())
+    );
+    let unmatched_user = joined
+        .rows
+        .iter()
+        .find(|row| row.values[0] == Value::Integer(3))
+        .expect("left join should preserve the unmatched user");
+    assert_eq!(
+        &unmatched_user.values[3..],
+        &[Value::Null, Value::Null],
     );
 }

@@ -454,6 +454,51 @@ button:disabled {
   font-style: italic;
 }
 
+.draft-row {
+  background: #1b222c;
+}
+
+.draft-row td {
+  vertical-align: top;
+}
+
+.draft-input {
+  min-width: 120px;
+  max-width: 220px;
+  padding: 6px 8px;
+  color: var(--text);
+  background: #101319;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
+
+.draft-null {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-bottom: 5px;
+  color: var(--muted);
+}
+
+.draft-null input {
+  margin: 0;
+}
+
+.draft-actions {
+  white-space: normal !important;
+}
+
+.draft-actions .button {
+  margin: 0 5px 5px 0;
+}
+
+.draft-error {
+  display: block;
+  max-width: 240px;
+  color: #ffaaa5;
+  white-space: normal;
+}
+
 .value-pill {
   display: inline-block;
   padding: 4px 8px;

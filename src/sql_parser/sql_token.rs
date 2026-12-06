@@ -268,7 +268,7 @@ impl Statement {
         )
     }
 
-    pub(crate) fn is_transaction_control(&self) -> bool {
+    pub(crate) fn cois_transaction_control(&self) -> bool {
         matches!(
             self,
             Statement::Begin | Statement::Commit | Statement::Rollback

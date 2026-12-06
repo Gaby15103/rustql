@@ -17,6 +17,7 @@ pub(crate) fn execute_select(
         .clone();
 
     let base_rows = read_base_rows(database, &base_entry)?;
+    let mut joined_schemas = vec![base_entry.schema.clone()];
     let mut combined_rows: Vec<Vec<(String, TableSchema, Row)>> = base_rows
         .into_iter()
         .map(|row| {
@@ -33,6 +34,7 @@ pub(crate) fn execute_select(
             .table(&join.table)
             .ok_or(StatementError::TableNotFound)?
             .clone();
+        joined_schemas.push(join_entry.schema.clone());
 
         let join_rows = read_base_rows(database, &join_entry)?;
         let mut next_rows = Vec::new();
@@ -155,7 +157,7 @@ pub(crate) fn execute_select(
         .map(|combined| project_joined_row(statement, combined))
         .collect::<Result<Vec<_>, _>>()?;
 
-    let columns = output_column_names(statement, &base_entry)?;
+    let columns = output_column_names(statement, &base_entry, &joined_schemas)?;
 
     Ok(QueryResult { columns, rows })
 }
@@ -183,18 +185,17 @@ fn read_base_rows(
 fn output_column_names(
     statement: &SelectStmt,
     base_entry: &TableEntry,
+    joined_schemas: &[TableSchema],
 ) -> Result<Vec<String>, RustqlError> {
     let mut columns = Vec::new();
 
     for item in &statement.columns {
         match item {
             SelectItem::Wildcard => {
-                for column in &base_entry.schema.columns {
-                    columns.push(format!(
-                        "{}.{}",
-                        base_entry.schema.name,
-                        column.name
-                    ));
+                for schema in joined_schemas {
+                    for column in &schema.columns {
+                        columns.push(format!("{}.{}", schema.name, column.name));
+                    }
                 }
             }
             SelectItem::Expr(Expr::Identifier(name)) => {
