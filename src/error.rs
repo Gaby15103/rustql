@@ -1,4 +1,4 @@
-use std::{error::Error, fmt};
+use std::{error::Error, fmt::{self, write}};
 
 #[derive(Debug)]
 pub enum RustqlError {
@@ -35,6 +35,7 @@ pub enum StatementError {
     InvalidUuid,
     UnknownScalarFunction(String),
     ScalarFunctionError(String),
+    ParameterCountMismatch { expected: usize, actual: usize },
     TransactionAlreadyActive,
     NoActiveTransaction,
     JournalCorrupted,
@@ -46,6 +47,7 @@ pub enum StatementError {
 pub enum StorageError {
     Io(std::io::Error),
     InvalidFileLength { bytes: u64 },
+    DatabaseLocked { path: String },
     PageLimitExceeded { requested: usize, max_pages: usize },
     InvalidCatalog(String),
     Catalog(CatalogError),
@@ -54,6 +56,7 @@ pub enum StorageError {
     InvalidFlushSize { size: usize, page_size: usize },
     SamePagePair { page: usize },
     RecordTooLarge { actual: usize, max: usize },
+    InvalidPage
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,6 +71,7 @@ pub enum TransactionError {
     JournalCorrupted,
     JournalChecksumMismatch,
     CommitFailed,
+    CommitOutcomeUnknown,
 }
 
 impl From<ParseError> for RustqlError {
@@ -85,6 +89,12 @@ impl From<StatementError> for RustqlError {
 impl From<StorageError> for RustqlError {
     fn from(error: StorageError) -> Self {
         Self::Storage(error)
+    }
+}
+
+impl From<TransactionError> for RustqlError {
+    fn from(error: TransactionError) -> Self {
+        Self::Transaction(error)
     }
 }
 
@@ -164,6 +174,9 @@ impl fmt::Display for StatementError {
             Self::ScalarFunctionError(message) => {
                 write!(f, "scalar function failed: {message}")
             }
+            Self::ParameterCountMismatch { expected, actual } => {
+                write!(f, "expected {expected} bound parameter(s), got {actual}")
+            }
             Self::TransactionAlreadyActive => write!(f, "transaction already active"),
             Self::NoActiveTransaction => write!(f, "no active transaction"),
             Self::JournalCorrupted => write!(f, ""),
@@ -183,7 +196,6 @@ impl fmt::Display for CatalogError {
 }
 impl Error for CatalogError {}
 
-
 impl From<CatalogError> for StorageError {
     fn from(error: CatalogError) -> Self {
         Self::Catalog(error)
@@ -198,6 +210,12 @@ impl fmt::Display for StorageError {
                 write!(
                     f,
                     "database file length {bytes} is not a whole number of pages"
+                )
+            }
+            Self::DatabaseLocked { path } => {
+                write!(
+                    f,
+                    "database file is already open by another RustQL instance: {path}"
                 )
             }
             Self::PageLimitExceeded {
@@ -223,7 +241,8 @@ impl fmt::Display for StorageError {
                     f,
                     "record is {actual} bytes; the maximum supported size is {max} bytes"
                 )
-            }
+            },
+            Self::InvalidPage => write!(f, "invalid or out-of-bounds B-tree page layout")
         }
     }
 }
@@ -245,6 +264,12 @@ impl std::fmt::Display for TransactionError {
             }
             Self::CommitFailed => {
                 write!(f, "transaction commit failed")
+            }
+            Self::CommitOutcomeUnknown => {
+                write!(
+                    f,
+                    "transaction commit outcome is unknown; recovery is required"
+                )
             }
         }
     }
@@ -286,7 +311,7 @@ impl fmt::Display for crate::storage::RowError {
             }
             RowError::TooManyColumns { max } => {
                 write!(f, "table has more than the maximum of {max} columns")
-            },
+            }
             RowError::InvalidRecordSize { expected, actual } => {
                 write!(
                     f,
@@ -321,10 +346,12 @@ impl Error for StorageError {
             | Self::PageLimitExceeded { .. }
             | Self::InvalidCatalog(_)
             | Self::Catalog(_)
+            | Self::DatabaseLocked { .. }
             | Self::PageNotLoaded { .. }
             | Self::InvalidFlushSize { .. }
             | Self::SamePagePair { .. }
             | Self::RecordTooLarge { .. } => None,
+            | Self::InvalidPage{} => None,
         }
     }
 }

@@ -2,9 +2,9 @@
 name = "rustql"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.89"
 
 [workspace]
-members = ["rustql-studio"]
 resolver = "3"
 
 [dependencies]

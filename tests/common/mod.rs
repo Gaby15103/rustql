@@ -13,28 +13,19 @@ pub struct TestDb {
 impl TestDb {
     pub fn new(name: &str) -> Self {
         let id = NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rustql_{name}_{}_{}.db",
-            std::process::id(),
-            id,
-        ));
+        let path =
+            std::env::temp_dir().join(format!("rustql_{name}_{}_{}.db", std::process::id(), id,));
 
         let _ = std::fs::remove_file(&path);
         let path_string = path.to_string_lossy();
 
-        let db = Database::open(&path_string)
-            .expect("failed to open temporary test database");
+        let db = Database::open(&path_string).expect("failed to open temporary test database");
 
-        Self {
-            db: Some(db),
-            path,
-        }
+        Self { db: Some(db), path }
     }
 
     pub fn db(&mut self) -> &mut Database {
-        self.db
-            .as_mut()
-            .expect("test database already closed")
+        self.db.as_mut().expect("test database already closed")
     }
 
     pub fn query(&mut self, sql: &str) -> QueryResult {
@@ -58,8 +49,7 @@ impl TestDb {
             drop(db);
         }
 
-        std::fs::remove_file(&self.path)
-            .expect("failed to remove temporary test database");
+        std::fs::remove_file(&self.path).expect("failed to remove temporary test database");
     }
 }
 

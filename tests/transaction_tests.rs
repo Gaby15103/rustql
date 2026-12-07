@@ -172,11 +172,39 @@ fn committed_journal_replays_to_database() {
         db.execute("BEGIN").unwrap();
         db.execute("INSERT INTO items VALUES (1)").unwrap();
         db.execute("COMMIT").unwrap();
+        drop(db);
     }
 
-    let recovered = Database::open(path.to_str().unwrap()).unwrap();
-    assert_eq!(
-        query_rows(&mut { recovered }, "SELECT id FROM items").len(),
-        1
-    );
+    {
+        let mut recovered = Database::open(path.to_str().unwrap()).unwrap();
+        assert_eq!(
+            query_rows(&mut recovered, "SELECT id FROM items").len(),
+            1
+        );
+    }
+
+    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_file(journal);
+}
+
+#[test]
+fn failed_statement_can_be_rolled_back_with_its_explicit_transaction() {
+    let (path, journal) = test_path("explicit_transaction_error_rollback");
+
+    {
+        let mut db = Database::open(path.to_str().unwrap()).unwrap();
+        db.execute("CREATE TABLE items (id INT PRIMARY KEY)")
+            .unwrap();
+        db.execute("INSERT INTO items VALUES (1)").unwrap();
+        db.execute("BEGIN").unwrap();
+        db.execute("INSERT INTO items VALUES (2)").unwrap();
+        assert!(db.execute("INSERT INTO items VALUES (1)").is_err());
+        assert!(db.is_transaction_active());
+        db.execute("ROLLBACK").unwrap();
+        assert_eq!(query_rows(&mut db, "SELECT id FROM items").len(), 1);
+        db.close().unwrap();
+    }
+
+    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_file(journal);
 }

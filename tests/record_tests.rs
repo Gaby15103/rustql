@@ -42,8 +42,8 @@ fn nullable_value_round_trips_through_record_bytes() {
         .make_row(vec![Value::Integer(1), Value::Null])
         .unwrap();
 
-    let bytes = row.to_bytes(&schema).unwrap();
-    let decoded = Row::from_bytes(&bytes, &schema).unwrap();
+    let bytes = row.to_bytes_var(&schema).unwrap();
+    let decoded = Row::from_bytes_var(&bytes, &schema).unwrap();
 
     assert_eq!(decoded, row);
 }

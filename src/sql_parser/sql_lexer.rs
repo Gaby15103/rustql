@@ -4,6 +4,7 @@ use crate::sql_parser::sql_token::{Keyword, Token};
 pub struct Lexer {
     chars: Vec<char>,
     pos: usize,
+    parameter_count: usize,
 }
 
 impl Lexer {
@@ -11,6 +12,7 @@ impl Lexer {
         Self {
             chars: input.chars().collect(),
             pos: 0,
+            parameter_count: 0,
         }
     }
     fn peek(&self) -> Option<char> {
@@ -65,6 +67,11 @@ impl Lexer {
                 tokens.push(self.read_number()?);
             } else if ch == '\'' {
                 tokens.push(self.read_string()?);
+            } else if ch == '?' {
+                self.advance();
+                let index = self.parameter_count;
+                self.parameter_count += 1;
+                tokens.push(Token::Parameter(index));
             } else {
                 tokens.push(self.read_symbol()?);
             }
@@ -91,7 +98,12 @@ impl Lexer {
             "INTO" => Token::Keyword(Keyword::Into),
             "VALUES" => Token::Keyword(Keyword::Values),
             "CREATE" => Token::Keyword(Keyword::Create),
+            "ALTER" => Token::Keyword(Keyword::Alter),
             "TABLE" => Token::Keyword(Keyword::Table),
+            "ADD" => Token::Keyword(Keyword::Add),
+            "COLUMN" => Token::Keyword(Keyword::Column),
+            "RENAME" => Token::Keyword(Keyword::Rename),
+            "TO" => Token::Keyword(Keyword::To),
             "IF" => Token::Keyword(Keyword::If),
             "EXISTS" => Token::Keyword(Keyword::Exists),
             "PRIMARY" => Token::Keyword(Keyword::Primary),
@@ -118,9 +130,7 @@ impl Lexer {
             "ASC" => Token::Keyword(Keyword::Asc),
             "DESC" => Token::Keyword(Keyword::Desc),
             "UNIQUE" => Token::Keyword(Keyword::Unique),
-            "AUTOINCREMENT" | "AUTO_INCREMENT" => {
-                Token::Keyword(Keyword::AutoIncrement)
-            }
+            "AUTOINCREMENT" | "AUTO_INCREMENT" => Token::Keyword(Keyword::AutoIncrement),
             "REFERENCES" => Token::Keyword(Keyword::References),
             "INNER" => Token::Keyword(Keyword::Inner),
             "LEFT" => Token::Keyword(Keyword::Left),

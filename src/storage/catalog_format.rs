@@ -3,10 +3,7 @@ use std::error::Error;
 use std::fmt;
 
 const MAGIC: &[u8; 8] = b"RUSTQL01";
-pub const FORMAT_VERSION: u16 = 4;
-pub(crate) const PREVIOUS_FORMAT_VERSION: u16 = 2;
-pub(crate) const AUTO_INCREMENT_FORMAT_VERSION: u16 = 3;
-pub(crate) const LEGACY_FORMAT_VERSION: u16 = 1;
+pub const FORMAT_VERSION: u16 = 5;
 const NO_PRIMARY_KEY: u16 = u16::MAX;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,16 +88,14 @@ pub fn encode(catalog: &Catalog) -> Result<[u8; PAGE_SIZE], CatalogFormatError> 
             .and_then(|index| u16::try_from(index).ok())
             .unwrap_or(NO_PRIMARY_KEY);
         write_u16(&mut bytes, primary_key)?;
-        write_u64(
-            &mut bytes,
-            entry.schema.auto_increment_next.unwrap_or(0),
-        )?;
+        write_u64(&mut bytes, entry.schema.auto_increment_next.unwrap_or(0))?;
     }
 
-    if bytes.len() > PAGE_SIZE {
+    if bytes.len() > PAGE_SIZE - 4 {
         return Err(CatalogFormatError::new(format!(
-            "catalog requires {} bytes but page 0 is only {PAGE_SIZE} bytes",
-            bytes.len()
+            "catalog requires {} bytes but only {} bytes are available",
+            bytes.len(),
+            PAGE_SIZE - 4
         )));
     }
 
@@ -113,19 +108,13 @@ pub fn decode(page: &[u8; PAGE_SIZE]) -> Result<Catalog, CatalogFormatError> {
     decode_versioned(page).map(|(_, catalog)| catalog)
 }
 
-pub fn decode_versioned(
-    page: &[u8; PAGE_SIZE],
-) -> Result<(u16, Catalog), CatalogFormatError> {
+pub fn decode_versioned(page: &[u8; PAGE_SIZE]) -> Result<(u16, Catalog), CatalogFormatError> {
     let mut reader = Reader::new(page);
 
     reader.expect_bytes(MAGIC, "invalid database format")?;
 
     let version = reader.read_u16()?;
-    if version != LEGACY_FORMAT_VERSION
-        && version != PREVIOUS_FORMAT_VERSION
-        && version != AUTO_INCREMENT_FORMAT_VERSION
-        && version != FORMAT_VERSION
-    {
+    if version != FORMAT_VERSION {
         return Err(CatalogFormatError::new(format!(
             "unsupported catalog format version {version}"
         )));
@@ -134,14 +123,13 @@ pub fn decode_versioned(
     let table_count = reader.read_u32()? as usize;
     let catalog = Catalog::new();
 
-    decode_tables(reader, catalog, table_count, version).map(|catalog| (version, catalog))
+    decode_tables(reader, catalog, table_count).map(|catalog| (version, catalog))
 }
 
 fn decode_tables(
     mut reader: Reader<'_>,
     mut catalog: Catalog,
     table_count: usize,
-    version: u16,
 ) -> Result<Catalog, CatalogFormatError> {
     for _ in 0..table_count {
         let table_name = reader.read_string("table name")?;
@@ -159,21 +147,16 @@ fn decode_tables(
                 0 => None,
                 1 => Some(crate::storage::ForeignKey {
                     table: reader
-                        .read_string("referenced table name")?
-                        .to_ascii_lowercase(),
+                    .read_string("referenced table name")?
+                    .to_ascii_lowercase(),
                     column: reader
-                        .read_string("referenced column name")?
-                        .to_ascii_lowercase(),
+                    .read_string("referenced column name")?
+                    .to_ascii_lowercase(),
                 }),
                 _ => return Err(CatalogFormatError::new("invalid stored foreign-key flag")),
             };
 
-            let allowed_flags = if version >= AUTO_INCREMENT_FORMAT_VERSION {
-                0b111
-            } else {
-                0b11
-            };
-            if flags & !allowed_flags != 0 {
+            if flags & !0b111 != 0 {
                 return Err(CatalogFormatError::new(
                     "invalid stored column constraint flags",
                 ));
@@ -184,8 +167,8 @@ fn decode_tables(
                 1 => ValueType::Text,
                 2 => ValueType::Bool,
                 3 => ValueType::Null,
-                4 if version >= FORMAT_VERSION => ValueType::Email,
-                5 if version >= FORMAT_VERSION => ValueType::Uuid,
+                4 => ValueType::Email,
+                5 => ValueType::Uuid,
                 _ => {
                     return Err(CatalogFormatError::new("invalid stored column value type"));
                 }
@@ -219,13 +202,9 @@ fn decode_tables(
         } else {
             Some(primary_key as usize)
         };
-        let auto_increment_next = if version >= AUTO_INCREMENT_FORMAT_VERSION {
-            match reader.read_u64()? {
-                0 => None,
-                next => Some(next),
-            }
-        } else {
-            None
+        let auto_increment_next = match reader.read_u64()? {
+            0 => None,
+            next => Some(next),
         };
 
         let auto_increment_columns = columns
@@ -237,8 +216,8 @@ fn decode_tables(
             [] => auto_increment_next.is_some(),
             [(index, column)] => {
                 auto_increment_next.is_none()
-                    || primary_key_index != Some(*index)
-                    || column.value_type != ValueType::Integer
+                || primary_key_index != Some(*index)
+                || column.value_type != ValueType::Integer
             }
             _ => true,
         };

@@ -292,10 +292,9 @@ fn read_table_page(
   let mut rows = Vec::with_capacity(limit + 1);
 
   while !cursor.end_of_table && rows.len() <= limit {
-    let row: Row = {
-      let bytes = cursor.value().map_err(|error| error.to_string())?;
-      Row::from_bytes(bytes, &schema).map_err(|error| error.to_string())?
-    };
+    let bytes = cursor.value().map_err(|error| error.to_string())?.to_vec();
+    let row: Row = Row::from_bytes_var(&bytes, &schema, cursor.pager)
+      .map_err(|error| error.to_string())?;
 
     rows.push(
       row.values

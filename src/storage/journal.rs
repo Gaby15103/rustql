@@ -1,9 +1,9 @@
+use crate::storage::pager::Page;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
-use std::collections::{HashMap, HashSet};
-use crate::storage::pager::Page;
 
 use crate::StorageError;
 
@@ -45,15 +45,14 @@ fn temporary_journal_path(journal_path: &Path) -> std::path::PathBuf {
     std::path::PathBuf::from(temporary)
 }
 
-
 pub(crate) fn write_commit(
     journal_path: &Path,
-    database_path: &Path,
+    database: &mut File,
     database_num_pages: usize,
     pages: &HashMap<usize, Page>,
     dirty_pages: &HashSet<usize>,
 ) -> Result<CommitOutcome, StorageError> {
-    recover(journal_path, database_path)?;
+    recover(journal_path, database)?;
 
     if database_num_pages == 0 || database_num_pages > TABLE_MAX_PAGES {
         return Err(invalid_journal("invalid database page count"));
@@ -66,9 +65,7 @@ pub(crate) fn write_commit(
         .iter()
         .any(|page_num| *page_num >= database_num_pages)
     {
-        return Err(invalid_journal(
-            "dirty page is outside database page range",
-        ));
+        return Err(invalid_journal("dirty page is outside database page range"));
     }
 
     let entry_count = page_numbers.len();
@@ -76,11 +73,11 @@ pub(crate) fn write_commit(
     let body_capacity = HEADER_SIZE
         .checked_add(
             entry_count
-            .checked_mul(8 + PAGE_SIZE)
-            .ok_or_else(|| invalid_journal("journal size overflow"))?,
+                .checked_mul(8 + PAGE_SIZE)
+                .ok_or_else(|| invalid_journal("journal size overflow"))?,
         )
         .ok_or_else(|| invalid_journal("journal size overflow"))?;
-    
+
     let mut body = Vec::with_capacity(body_capacity);
     body.extend_from_slice(MAGIC);
     body.extend_from_slice(&VERSION.to_le_bytes());
@@ -120,9 +117,7 @@ pub(crate) fn write_commit(
     fs::rename(&temporary, journal_path)?;
     sync_parent_directory(journal_path)?;
 
-    let mut journal = OpenOptions::new()
-        .append(true)
-        .open(journal_path)?;
+    let mut journal = OpenOptions::new().append(true).open(journal_path)?;
 
     let marker_result = journal
         .write_all(COMMIT_MARKER)
@@ -131,38 +126,31 @@ pub(crate) fn write_commit(
     if let Err(marker_error) = marker_result {
         drop(journal);
 
-        return match recover(journal_path, database_path) {
+        return match recover(journal_path, database) {
             Ok(true) => Ok(CommitOutcome::Committed),
             Ok(false) => Err(marker_error.into()),
-            Err(StorageError::Io(error))
-                if error.kind() == std::io::ErrorKind::InvalidData =>
-                {
-                    Err(StorageError::Io(error))
-                }
+            Err(StorageError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidData => {
+                Err(StorageError::Io(error))
+            }
             Err(_) => Ok(CommitOutcome::RecoveryRequired),
         };
     }
 
     drop(journal);
 
-    match recover(journal_path, database_path) {
+    match recover(journal_path, database) {
         Ok(true) => Ok(CommitOutcome::Committed),
         Ok(false) => Err(invalid_journal(
             "commit marker missing after successful sync",
         )),
-        Err(StorageError::Io(error))
-            if error.kind() == std::io::ErrorKind::InvalidData =>
-            {
-                Err(StorageError::Io(error))
-            }
+        Err(StorageError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidData => {
+            Err(StorageError::Io(error))
+        }
         Err(_) => Ok(CommitOutcome::RecoveryRequired),
     }
 }
 
-pub(crate) fn recover(
-    journal_path: &Path,
-    database_path: &Path,
-) -> Result<bool, StorageError> {
+pub(crate) fn recover(journal_path: &Path, database: &mut File) -> Result<bool, StorageError> {
     let mut journal = match File::open(journal_path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -176,9 +164,7 @@ pub(crate) fn recover(
     let mut bytes = Vec::new();
     journal.read_to_end(&mut bytes)?;
 
-    if bytes.len() < COMMIT_MARKER.len()
-        || !bytes.ends_with(COMMIT_MARKER)
-    {
+    if bytes.len() < COMMIT_MARKER.len() || !bytes.ends_with(COMMIT_MARKER) {
         clear_journal(journal_path)?;
         return Ok(false);
     }
@@ -200,20 +186,20 @@ pub(crate) fn recover(
         return Err(invalid_journal("committed journal checksum mismatch"));
     }
 
-    apply_body(body, database_path)?;
+    apply_body(body, database)?;
     let _ = clear_journal(journal_path);
     Ok(true)
 }
 
-fn apply_body(body: &[u8], database_path: &Path) -> Result<(), StorageError> {
+fn apply_body(body: &[u8], database: &mut File) -> Result<(), StorageError> {
     if body.len() < HEADER_SIZE || &body[..8] != MAGIC {
         return Err(invalid_journal("invalid committed journal header"));
     }
 
     let version = u32::from_le_bytes(
         body[8..12]
-        .try_into()
-        .map_err(|_| invalid_journal("invalid journal version"))?,
+            .try_into()
+            .map_err(|_| invalid_journal("invalid journal version"))?,
     );
     if version != VERSION {
         return Err(invalid_journal("unsupported journal version"));
@@ -221,8 +207,8 @@ fn apply_body(body: &[u8], database_path: &Path) -> Result<(), StorageError> {
 
     let num_pages_u64 = u64::from_le_bytes(
         body[12..20]
-        .try_into()
-        .map_err(|_| invalid_journal("invalid journal page count"))?,
+            .try_into()
+            .map_err(|_| invalid_journal("invalid journal page count"))?,
     );
     let num_pages = usize::try_from(num_pages_u64)
         .map_err(|_| invalid_journal("journal page count is too large"))?;
@@ -233,8 +219,8 @@ fn apply_body(body: &[u8], database_path: &Path) -> Result<(), StorageError> {
 
     let entry_count_u64 = u64::from_le_bytes(
         body[20..28]
-        .try_into()
-        .map_err(|_| invalid_journal("invalid journal entry count"))?,
+            .try_into()
+            .map_err(|_| invalid_journal("invalid journal entry count"))?,
     );
     let entry_count = usize::try_from(entry_count_u64)
         .map_err(|_| invalid_journal("journal entry count is too large"))?;
@@ -248,8 +234,8 @@ fn apply_body(body: &[u8], database_path: &Path) -> Result<(), StorageError> {
     let expected_len = HEADER_SIZE
         .checked_add(
             entry_count
-            .checked_mul(8 + PAGE_SIZE)
-            .ok_or_else(|| invalid_journal("journal size overflow"))?,
+                .checked_mul(8 + PAGE_SIZE)
+                .ok_or_else(|| invalid_journal("journal size overflow"))?,
         )
         .ok_or_else(|| invalid_journal("journal size overflow"))?;
 
@@ -257,20 +243,14 @@ fn apply_body(body: &[u8], database_path: &Path) -> Result<(), StorageError> {
         return Err(invalid_journal("committed journal has an invalid length"));
     }
 
-    let mut database = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .open(database_path)?;
-
     let mut offset = HEADER_SIZE;
     let mut previous_page_num = None;
 
     for _ in 0..entry_count {
         let page_num_u64 = u64::from_le_bytes(
             body[offset..offset + 8]
-            .try_into()
-            .map_err(|_| invalid_journal("invalid page number in journal"))?,
+                .try_into()
+                .map_err(|_| invalid_journal("invalid page number in journal"))?,
         );
         offset += 8;
 

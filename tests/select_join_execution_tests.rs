@@ -7,39 +7,44 @@ use rustql::vm::StatementResult;
 fn order_by_qualified_join_column() {
     let mut db = TestDb::new("select_where_order_limit");
 
-    db.db().execute(
-        "CREATE TABLE teams (
+    db.db()
+        .execute(
+            "CREATE TABLE teams (
             id INT PRIMARY KEY,
             name TEXT
         )",
-    )
+        )
         .unwrap();
 
-    db.db().execute(
-        "CREATE TABLE users (
+    db.db()
+        .execute(
+            "CREATE TABLE users (
             id INT PRIMARY KEY,
             team_id INT,
             name TEXT
         )",
-    )
+        )
         .unwrap();
 
-    db.db().execute(
-        "INSERT INTO teams VALUES
+    db.db()
+        .execute(
+            "INSERT INTO teams VALUES
             (1, 'Blue'),
             (2, 'Red')",
-    )
+        )
         .unwrap();
 
-    db.db().execute(
-        "INSERT INTO users VALUES
+    db.db()
+        .execute(
+            "INSERT INTO users VALUES
             (1, 1, 'Ada'),
             (2, 2, 'Grace'),
             (3, 99, 'Lin')",
-    )
+        )
         .unwrap();
 
-    let results = db.db()
+    let results = db
+        .db()
         .execute(
             "SELECT users.name
              FROM users
@@ -53,17 +58,13 @@ fn order_by_qualified_join_column() {
         panic!("expected query result");
     };
 
-    assert_eq!(
-        query.rows[0].values,
-        vec![Value::Text("Ada".into())]
-    );
+    assert_eq!(query.rows[0].values, vec![Value::Text("Ada".into())]);
 
-    let joined = db
-        .query(
-            "SELECT *
+    let joined = db.query(
+        "SELECT *
              FROM users
              LEFT JOIN teams ON users.team_id = teams.id",
-        );
+    );
 
     assert_eq!(
         joined.columns,
@@ -86,9 +87,20 @@ fn order_by_qualified_join_column() {
         .iter()
         .find(|row| row.values[0] == Value::Integer(3))
         .expect("left join should preserve the unmatched user");
-    assert_eq!(
-        &unmatched_user.values[3..],
-        &[Value::Null, Value::Null],
+    assert_eq!(&unmatched_user.values[3..], &[Value::Null, Value::Null],);
+
+    let limited_left_join = db.query(
+        "SELECT users.id, teams.name
+         FROM users
+         LEFT JOIN teams ON users.team_id = teams.id
+         LIMIT 10",
+    );
+    assert_eq!(limited_left_join.rows.len(), 3);
+    assert!(
+        limited_left_join
+            .rows
+            .iter()
+            .any(|row| { row.values[0] == Value::Integer(3) && row.values[1] == Value::Null })
     );
 
     let aliased = db.query(

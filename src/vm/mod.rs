@@ -10,13 +10,18 @@ mod expressions;
 
 #[derive(Debug)]
 pub enum StatementResult {
+    /// A SELECT statement result.
     Query(QueryResult),
+    /// A non-query statement and its affected-row count.
     Command { rows_affected: usize },
 }
 
+/// The projected columns and rows returned by a SELECT statement.
 #[derive(Debug)]
 pub struct QueryResult {
+    /// Names corresponding to each value in returned rows.
     pub columns: Vec<String>,
+    /// Materialized result rows.
     pub rows: Vec<crate::storage::Row>,
 }
 
@@ -29,22 +34,24 @@ pub fn execute_statement(
             dml::execute_create_table(statement, database)?;
             Ok(StatementResult::Command { rows_affected: 0 })
         }
+        Statement::AlterTable(statement) => {
+            let affected_row = dml::execute_alter_table(statement, database)?;
+            Ok(StatementResult::Command { rows_affected: affected_row  })
+        }
         Statement::Insert(statement) => {
-            dml::execute_insert(statement, database)?;
-            Ok(StatementResult::Command { rows_affected: 1 })
+            let rows_affected = dml::execute_insert(statement, database)?;
+            Ok(StatementResult::Command { rows_affected })
         }
-        Statement::Select(statement) => {
-            Ok(StatementResult::Query(
-                select::execute_select(statement, database)?,
-            ))
-        }
+        Statement::Select(statement) => Ok(StatementResult::Query(select::execute_select(
+            statement, database,
+        )?)),
         Statement::Update(statement) => {
-            dml::execute_update(statement, database)?;
-            Ok(StatementResult::Command { rows_affected: 0 })
+            let rows_affected = dml::execute_update(statement, database)?;
+            Ok(StatementResult::Command { rows_affected })
         }
         Statement::Delete(statement) => {
-            dml::execute_delete(statement, database)?;
-            Ok(StatementResult::Command { rows_affected: 0 })
+            let rows_affected = dml::execute_delete(statement, database)?;
+            Ok(StatementResult::Command { rows_affected })
         }
         Statement::DropTable(statement) => {
             dml::execute_drop_table(statement, database)?;

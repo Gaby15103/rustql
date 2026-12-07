@@ -1,12 +1,11 @@
-use std::collections::HashMap;
-use crate::storage::TableSchema;
 use crate::error::CatalogError;
+use crate::storage::TableSchema;
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Catalog {
     tables: HashMap<String, TableEntry>,
 }
-
 
 impl Catalog {
     pub fn new() -> Self {
@@ -35,7 +34,7 @@ impl Catalog {
 
         Ok(())
     }
-    pub fn names(&self) -> Vec<String>{
+    pub fn names(&self) -> Vec<String> {
         let mut names: Vec<String> = self.tables.keys().cloned().collect();
         names.sort();
         names

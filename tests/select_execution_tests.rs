@@ -4,19 +4,12 @@ use common::TestDb;
 use rustql::storage::{Database, Value};
 use rustql::vm::StatementResult;
 
-fn values(
-    database: &mut Database,
-    sql: &str,
-) -> (Vec<String>, Vec<Vec<Value>>) {
+fn values(database: &mut Database, sql: &str) -> (Vec<String>, Vec<Vec<Value>>) {
     let results = database.execute(sql).unwrap();
 
     for result in results {
         if let StatementResult::Query(query) = result {
-            let rows = query
-                .rows
-                .into_iter()
-                .map(|row| row.values)
-                .collect();
+            let rows = query.rows.into_iter().map(|row| row.values).collect();
 
             return (query.columns, rows);
         }
@@ -29,22 +22,24 @@ fn values(
 fn select_applies_where_order_by_and_limit() {
     let mut db = TestDb::new("select_applies_where_order_by_and_limit");
 
-    db.db().execute(
-        "CREATE TABLE items (
+    db.db()
+        .execute(
+            "CREATE TABLE items (
             id INT PRIMARY KEY,
             name TEXT,
             score INT
         )",
-    )
+        )
         .unwrap();
 
-    db.db().execute(
-        "INSERT INTO items VALUES
+    db.db()
+        .execute(
+            "INSERT INTO items VALUES
             (1, 'alpha', 20),
             (2, 'bravo', 50),
             (3, 'charlie', 30),
             (4, 'delta', 40)",
-    )
+        )
         .unwrap();
 
     let (columns, rows) = values(
@@ -67,20 +62,59 @@ fn select_applies_where_order_by_and_limit() {
 }
 
 #[test]
+fn simple_limited_select_applies_filter_before_limit() {
+    let mut db = TestDb::new("simple_limited_select");
+    db.db()
+        .execute("CREATE TABLE items (id INT PRIMARY KEY)")
+        .unwrap();
+    db.db()
+        .execute("INSERT INTO items VALUES (1), (2), (3)")
+        .unwrap();
+
+    let (_, rows) = values(&mut db.db(), "SELECT id FROM items WHERE id >= 2 LIMIT 1");
+
+    assert_eq!(rows.len(), 1);
+    assert!(matches!(rows[0][0], Value::Integer(value) if value >= 2));
+}
+
+#[test]
+fn limited_primary_key_equality_reads_the_matching_row() {
+    let mut db = TestDb::new("primary_key_equality_lookup");
+    db.db()
+        .execute("CREATE TABLE items (id INT PRIMARY KEY, label TEXT)")
+        .unwrap();
+    db.db()
+        .execute("INSERT INTO items VALUES (1, 'one'), (2, 'two'), (3, 'three')")
+        .unwrap();
+
+    let (_, rows) = values(
+        &mut db.db(),
+        "SELECT label FROM items WHERE id = 2 AND label = 'two' LIMIT 1",
+    );
+    assert_eq!(rows, vec![vec![Value::Text("two".to_owned())]]);
+
+    let (_, missing) = values(
+        &mut db.db(),
+        "SELECT label FROM items WHERE id = 99 LIMIT 1",
+    );
+    assert!(missing.is_empty());
+}
+
+#[test]
 fn select_supports_aliases() {
     let mut db = TestDb::new("select_supports_aliases");
 
-    db.db().execute(
-        "CREATE TABLE items (
+    db.db()
+        .execute(
+            "CREATE TABLE items (
             id INT PRIMARY KEY,
             price INT
         )",
-    )
+        )
         .unwrap();
 
-    db.db().execute(
-        "INSERT INTO items VALUES (1, 10), (2, 25)",
-    )
+    db.db()
+        .execute("INSERT INTO items VALUES (1, 10), (2, 25)")
         .unwrap();
 
     let (columns, rows) = values(
@@ -94,10 +128,7 @@ fn select_supports_aliases() {
     assert_eq!(rows.len(), 2);
     assert_eq!(
         rows,
-        vec![
-            vec![Value::Integer(15)],
-            vec![Value::Integer(30)],
-        ]
+        vec![vec![Value::Integer(15)], vec![Value::Integer(30)],]
     );
 }
 
@@ -105,17 +136,17 @@ fn select_supports_aliases() {
 fn select_identifiers_are_case_insensitive() {
     let mut db = TestDb::new("select_identifiers_are_case_insensitive");
 
-    db.db().execute(
-        "CREATE TABLE Users (
+    db.db()
+        .execute(
+            "CREATE TABLE Users (
             ID INT PRIMARY KEY,
             Name TEXT
         )",
-    )
+        )
         .unwrap();
 
-    db.db().execute(
-        "INSERT INTO users (ID, NAME) VALUES (1, 'Ada')",
-    )
+    db.db()
+        .execute("INSERT INTO users (ID, NAME) VALUES (1, 'Ada')")
         .unwrap();
 
     let (columns, rows) = values(
@@ -136,22 +167,19 @@ fn select_identifiers_are_case_insensitive() {
 fn limit_zero_returns_no_rows() {
     let mut db = TestDb::new("limit_zero_returns_no_rows");
 
-    db.db().execute(
-        "CREATE TABLE items (
+    db.db()
+        .execute(
+            "CREATE TABLE items (
             id INT PRIMARY KEY
         )",
-    )
+        )
         .unwrap();
 
-    db.db().execute(
-        "INSERT INTO items VALUES (1), (2)",
-    )
+    db.db()
+        .execute("INSERT INTO items VALUES (1), (2)")
         .unwrap();
 
-    let (_, rows) = values(
-        &mut db.db(),
-        "SELECT id FROM items LIMIT 0",
-    );
+    let (_, rows) = values(&mut db.db(), "SELECT id FROM items LIMIT 0");
 
     assert!(rows.is_empty());
 }
@@ -160,11 +188,12 @@ fn limit_zero_returns_no_rows() {
 fn unsupported_function_is_rejected() {
     let mut db = TestDb::new("unsupported_function_is_rejected");
 
-    db.db().execute(
-        "CREATE TABLE items (
+    db.db()
+        .execute(
+            "CREATE TABLE items (
             id INT PRIMARY KEY
         )",
-    )
+        )
         .unwrap();
 
     db.db().execute("INSERT INTO items VALUES (1)").unwrap();
@@ -208,7 +237,11 @@ fn nullable_values_round_trip_and_null_comparisons_follow_contract() {
     );
 
     assert_eq!(
-        result.rows.into_iter().map(|row| row.values).collect::<Vec<_>>(),
+        result
+            .rows
+            .into_iter()
+            .map(|row| row.values)
+            .collect::<Vec<_>>(),
         vec![
             vec![
                 Value::Null,
@@ -257,7 +290,11 @@ fn aggregates_grouping_having_and_like_work_together() {
          ORDER BY team",
     );
     assert_eq!(
-        query.rows.into_iter().map(|row| row.values).collect::<Vec<_>>(),
+        query
+            .rows
+            .into_iter()
+            .map(|row| row.values)
+            .collect::<Vec<_>>(),
         vec![vec![
             Value::Text("blue".into()),
             Value::Integer(2),
@@ -272,10 +309,7 @@ fn aggregates_grouping_having_and_like_work_together() {
         "SELECT id FROM scores
          WHERE team NOT LIKE 'bl%' AND id > 2",
     );
-    assert_eq!(
-        not_like.rows[0].values,
-        vec![Value::Integer(3)],
-    );
+    assert_eq!(not_like.rows[0].values, vec![Value::Integer(3)],);
 }
 
 #[test]
@@ -309,7 +343,11 @@ fn auto_increment_primary_key_generates_persistent_non_reused_ids() {
 
     let query = db.query("SELECT id, email FROM users ORDER BY id");
     assert_eq!(
-        query.rows.into_iter().map(|row| row.values).collect::<Vec<_>>(),
+        query
+            .rows
+            .into_iter()
+            .map(|row| row.values)
+            .collect::<Vec<_>>(),
         vec![
             vec![Value::Integer(1), Value::Text("a@example.test".into())],
             vec![Value::Integer(3), Value::Text("c@example.test".into())],
@@ -347,9 +385,11 @@ fn email_uuid_types_validate_and_uuid_function_can_generate_values() {
         panic!("UUID() should return text");
     };
     assert_eq!(token.len(), 36);
-    assert!(token.chars().all(|character| {
-        character.is_ascii_hexdigit() || character == '-'
-    }));
+    assert!(
+        token
+            .chars()
+            .all(|character| { character.is_ascii_hexdigit() || character == '-' })
+    );
 
     let error = db
         .db()
@@ -377,13 +417,10 @@ fn email_uuid_types_validate_and_uuid_function_can_generate_values() {
 
 #[test]
 fn registered_scalar_functions_are_available_in_sql() {
-    rustql::functions::register_scalar_function(
-        "TEST_ADD_SUFFIX",
-        |arguments| match arguments {
-            [Value::Text(value)] => Ok(Value::Text(format!("{value}-ok"))),
-            _ => Err("TEST_ADD_SUFFIX expects one text argument".to_owned()),
-        },
-    )
+    rustql::functions::register_scalar_function("TEST_ADD_SUFFIX", |arguments| match arguments {
+        [Value::Text(value)] => Ok(Value::Text(format!("{value}-ok"))),
+        _ => Err("TEST_ADD_SUFFIX expects one text argument".to_owned()),
+    })
     .unwrap();
 
     let mut db = TestDb::new("registered_scalar_functions");
@@ -393,11 +430,6 @@ fn registered_scalar_functions_are_available_in_sql() {
     db.db()
         .execute("INSERT INTO items VALUES (1, 'rustql')")
         .unwrap();
-    let query = db.query(
-        "SELECT TEST_ADD_SUFFIX(label) FROM items WHERE LENGTH(label) = 6",
-    );
-    assert_eq!(
-        query.rows[0].values,
-        vec![Value::Text("rustql-ok".into())],
-    );
+    let query = db.query("SELECT TEST_ADD_SUFFIX(label) FROM items WHERE LENGTH(label) = 6");
+    assert_eq!(query.rows[0].values, vec![Value::Text("rustql-ok".into())],);
 }

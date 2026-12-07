@@ -1,20 +1,13 @@
 use crate::error::StatementError;
-use crate::sql_parser::{
-    BinaryOperator, Expr, LiteralValue, UnaryOperator,
-};
+use crate::sql_parser::{BinaryOperator, Expr, LiteralValue, UnaryOperator};
 use crate::storage::{Row, TableSchema, Value};
 use std::cmp::Ordering;
 
-pub(crate) fn column_index(
-    schema: &TableSchema,
-    name: &str,
-) -> Result<usize, StatementError> {
+pub(crate) fn column_index(schema: &TableSchema, name: &str) -> Result<usize, StatementError> {
     schema
         .columns
         .iter()
-        .position(|column| {
-            column.name.eq_ignore_ascii_case(name)
-        })
+        .position(|column| column.name.eq_ignore_ascii_case(name))
         .ok_or(StatementError::ColumnNotFound)
 }
 
@@ -69,15 +62,9 @@ pub(crate) fn evaluate_value(
     schema: &TableSchema,
 ) -> Result<Value, StatementError> {
     match expression {
-        Expr::Literal(LiteralValue::Integer(value)) => {
-            Ok(Value::Integer(*value))
-        }
-        Expr::Literal(LiteralValue::String(value)) => {
-            Ok(Value::Text(value.clone()))
-        }
-        Expr::Literal(LiteralValue::Boolean(value)) => {
-            Ok(Value::Bool(*value))
-        }
+        Expr::Literal(LiteralValue::Integer(value)) => Ok(Value::Integer(*value)),
+        Expr::Literal(LiteralValue::String(value)) => Ok(Value::Text(value.clone())),
+        Expr::Literal(LiteralValue::Boolean(value)) => Ok(Value::Bool(*value)),
         Expr::Literal(LiteralValue::Null) => Ok(Value::Null),
         Expr::Identifier(name) => {
             let index = column_index(schema, name)?;
@@ -95,9 +82,7 @@ pub(crate) fn evaluate_value(
             let value = evaluate_value(expr, row, schema)?;
 
             match (op, value) {
-                (UnaryOperator::Not, Value::Bool(value)) => {
-                    Ok(Value::Bool(!value))
-                }
+                (UnaryOperator::Not, Value::Bool(value)) => Ok(Value::Bool(!value)),
                 (UnaryOperator::Not, Value::Null) => Ok(Value::Null),
                 (UnaryOperator::Minus, Value::Integer(value)) => value
                     .checked_neg()
@@ -111,22 +96,14 @@ pub(crate) fn evaluate_value(
             let right = evaluate_value(right, row, schema)?;
 
             match op {
-                BinaryOperator::And => {
-                    match (left, right) {
-                        (Value::Bool(left), Value::Bool(right)) => {
-                            Ok(Value::Bool(left && right))
-                        }
-                        _ => Err(StatementError::UnsupportedExpression),
-                    }
-                }
-                BinaryOperator::Or => {
-                    match (left, right) {
-                        (Value::Bool(left), Value::Bool(right)) => {
-                            Ok(Value::Bool(left || right))
-                        }
-                        _ => Err(StatementError::UnsupportedExpression),
-                    }
-                }
+                BinaryOperator::And => match (left, right) {
+                    (Value::Bool(left), Value::Bool(right)) => Ok(Value::Bool(left && right)),
+                    _ => Err(StatementError::UnsupportedExpression),
+                },
+                BinaryOperator::Or => match (left, right) {
+                    (Value::Bool(left), Value::Bool(right)) => Ok(Value::Bool(left || right)),
+                    _ => Err(StatementError::UnsupportedExpression),
+                },
                 BinaryOperator::Eq => {
                     if left == Value::Null || right == Value::Null {
                         Ok(Value::Bool(false))
@@ -150,18 +127,10 @@ pub(crate) fn evaluate_value(
                     };
 
                     let result = match op {
-                        BinaryOperator::Lt => {
-                            ordering == Ordering::Less
-                        }
-                        BinaryOperator::Gt => {
-                            ordering == Ordering::Greater
-                        }
-                        BinaryOperator::LtEq => {
-                            ordering != Ordering::Greater
-                        }
-                        BinaryOperator::GtEq => {
-                            ordering != Ordering::Less
-                        }
+                        BinaryOperator::Lt => ordering == Ordering::Less,
+                        BinaryOperator::Gt => ordering == Ordering::Greater,
+                        BinaryOperator::LtEq => ordering != Ordering::Greater,
+                        BinaryOperator::GtEq => ordering != Ordering::Less,
                         _ => unreachable!(),
                     };
 
@@ -178,31 +147,19 @@ pub(crate) fn evaluate_value(
                 | BinaryOperator::Minus
                 | BinaryOperator::Star
                 | BinaryOperator::Slash => {
-                    let (Value::Integer(left), Value::Integer(right)) =
-                        (left, right)
-                    else {
-                        return Err(
-                            StatementError::UnsupportedExpression
-                        );
+                    let (Value::Integer(left), Value::Integer(right)) = (left, right) else {
+                        return Err(StatementError::UnsupportedExpression);
                     };
 
                     let result = match op {
-                        BinaryOperator::Plus => {
-                            left.checked_add(right)
-                        }
-                        BinaryOperator::Minus => {
-                            left.checked_sub(right)
-                        }
-                        BinaryOperator::Star => {
-                            left.checked_mul(right)
-                        }
-                        BinaryOperator::Slash if right != 0 => {
-                            left.checked_div(right)
-                        }
+                        BinaryOperator::Plus => left.checked_add(right),
+                        BinaryOperator::Minus => left.checked_sub(right),
+                        BinaryOperator::Star => left.checked_mul(right),
+                        BinaryOperator::Slash if right != 0 => left.checked_div(right),
                         BinaryOperator::Slash => None,
                         _ => unreachable!(),
                     }
-                        .ok_or(StatementError::UnsupportedExpression)?;
+                    .ok_or(StatementError::UnsupportedExpression)?;
 
                     Ok(Value::Integer(result))
                 }
@@ -240,8 +197,7 @@ pub(crate) fn like_matches(value: &str, pattern: &str) -> bool {
             }
             literal => {
                 for index in 1..=value.len() {
-                    current[index] =
-                        previous[index - 1] && value[index - 1] == literal;
+                    current[index] = previous[index - 1] && value[index - 1] == literal;
                 }
             }
         }
@@ -257,23 +213,14 @@ pub(crate) fn compare_values(
 ) -> Result<Option<Ordering>, StatementError> {
     match (left, right) {
         (Value::Null, _) | (_, Value::Null) => Ok(None),
-        (Value::Integer(left), Value::Integer(right)) => {
-            Ok(Some(left.cmp(right)))
-        }
-        (Value::Text(left), Value::Text(right)) => {
-            Ok(Some(left.cmp(right)))
-        }
-        (Value::Bool(left), Value::Bool(right)) => {
-            Ok(Some(left.cmp(right)))
-        }
+        (Value::Integer(left), Value::Integer(right)) => Ok(Some(left.cmp(right))),
+        (Value::Text(left), Value::Text(right)) => Ok(Some(left.cmp(right))),
+        (Value::Bool(left), Value::Bool(right)) => Ok(Some(left.cmp(right))),
         _ => Err(StatementError::UnsupportedExpression),
     }
 }
 
-pub(crate) fn compare_for_order(
-    left: &Value,
-    right: &Value,
-) -> Ordering {
+pub(crate) fn compare_for_order(left: &Value, right: &Value) -> Ordering {
     match compare_values(left, right) {
         Ok(Some(ordering)) => ordering,
         Ok(None) => match (left, right) {

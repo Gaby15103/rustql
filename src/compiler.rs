@@ -36,13 +36,12 @@ pub fn prepare_statement(input: &str, schema: &TableSchema) -> Result<Statement,
 
         return Ok(Statement::Insert(row));
     }
-    if input.starts_with("create"){
+    if input.starts_with("create") {
         let mut parts = input.split_whitespace();
         let _keyword = parts.next();
         let creating_type = parts.next().ok_or(PrepareError::SyntaxError)?;
-        if creating_type == "table"{
-            
-            return Ok(Statement::Create)
+        if creating_type == "table" {
+            return Ok(Statement::Create);
         }
     }
 

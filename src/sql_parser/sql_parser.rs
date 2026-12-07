@@ -1,9 +1,10 @@
+use crate::sql_parser::DataType::Bool;
 use crate::sql_parser::sql_token::{
     Assignment, BinaryOperator, ColumnDef, CreateTableStmt, DataType, DeleteStmt, Expr,
     ForeignKeyDef, InsertStmt, JoinClause, JoinType, Keyword, LiteralValue, SelectItem, SelectStmt,
     Statement, Token, UnaryOperator, UpdateStmt,
 };
-use crate::sql_parser::{DropTableStmt, OrderBy};
+use crate::sql_parser::{AlterTableAction, AlterTableStmt, DropTableStmt, OrderBy};
 
 pub struct Parser {
     tokens: Vec<Token>,
@@ -93,6 +94,7 @@ impl Parser {
             Token::Keyword(Keyword::Select) => Statement::Select(self.parse_select()?),
             Token::Keyword(Keyword::Insert) => Statement::Insert(self.parse_insert()?),
             Token::Keyword(Keyword::Create) => Statement::CreateTable(self.parse_create_table()?),
+            Token::Keyword(Keyword::Alter) => Statement::AlterTable(self.parse_alter_table()?),
             Token::Keyword(Keyword::Update) => Statement::Update(self.parse_update()?),
             Token::Keyword(Keyword::Delete) => Statement::Delete(self.parse_delete()?),
             Token::Keyword(Keyword::Drop) => Statement::DropTable(self.parse_drop_table()?),
@@ -302,70 +304,7 @@ impl Parser {
 
         let mut columns = Vec::new();
         loop {
-            let name = self.expect_identifier()?;
-            let data_type = match self.advance() {
-                Token::Keyword(Keyword::Int) => DataType::Int,
-                Token::Keyword(Keyword::Text) => DataType::Text,
-                Token::Keyword(Keyword::Bool) => DataType::Bool,
-                Token::Identifier(type_name) if type_name.eq_ignore_ascii_case("EMAIL") => {
-                    DataType::Email
-                }
-                Token::Identifier(type_name) if type_name.eq_ignore_ascii_case("UUID") => {
-                    DataType::Uuid
-                }
-                other => return Err(format!("Expected column data type, found {:?}", other)),
-            };
-
-            let mut is_primary_key = false;
-            let mut is_nullable = true;
-            let mut is_unique = false;
-            let mut auto_increment = false;
-            let mut foreign_key = None;
-
-            // Parse optional column constraints in any order
-            loop {
-                if self.consume_keyword(Keyword::Primary) {
-                    self.expect_keyword(Keyword::Key)?;
-                    is_primary_key = true;
-                    is_nullable = false;
-                } else if self.consume_keyword(Keyword::Not) {
-                    self.expect_keyword(Keyword::Null)?;
-                    is_nullable = false;
-                } else if self.consume_keyword(Keyword::Null) {
-                    is_nullable = true;
-                } else if self.consume_keyword(Keyword::Unique) {
-                    is_unique = true;
-                } else if self.consume_keyword(Keyword::AutoIncrement) {
-                    if auto_increment {
-                        return Err("AUTOINCREMENT may only be specified once".into());
-                    }
-                    auto_increment = true;
-                } else if self.consume_keyword(Keyword::References) {
-                    if foreign_key.is_some() {
-                        return Err("a column may have only one REFERENCES constraint".into());
-                    }
-                    let referenced_table = self.expect_identifier()?;
-                    self.expect_token(Token::LParen)?;
-                    let referenced_column = self.expect_identifier()?;
-                    self.expect_token(Token::RParen)?;
-                    foreign_key = Some(ForeignKeyDef {
-                        table: referenced_table,
-                        column: referenced_column,
-                    });
-                } else {
-                    break;
-                }
-            }
-
-            columns.push(ColumnDef {
-                name,
-                data_type,
-                is_primary_key,
-                is_nullable,
-                is_unique,
-                auto_increment,
-                foreign_key,
-            });
+            columns.push(self.parse_column_def()?);
 
             if !self.consume_token(&Token::Comma) {
                 break;
@@ -379,6 +318,41 @@ impl Parser {
             if_not_exists,
             columns,
         })
+    }
+
+    fn parse_alter_table(&mut self) -> Result<AlterTableStmt, String>{
+        self.expect_keyword(Keyword::Alter)?;
+        self.expect_keyword(Keyword::Table)?;
+        let table = self.expect_identifier()?;
+
+        let action = if self.consume_keyword(Keyword::Add){
+            self.consume_keyword(Keyword::Column);
+            let col_def = self.parse_column_def()?;
+            AlterTableAction::AddColumn(col_def)
+        }else if self.consume_keyword(Keyword::Drop){
+            self.consume_keyword(Keyword::Column);
+            let col_name = self.expect_identifier()?;
+            AlterTableAction::DropColumn(col_name)
+        } else if self.consume_keyword(Keyword::Rename){
+            if self.consume_keyword(Keyword::To) {
+                let new_table = self.expect_identifier()?;
+                AlterTableAction::RenameTable(new_table)
+            } else {
+                // ALTER TABLE t RENAME [COLUMN] old_col TO new_col
+                self.consume_keyword(Keyword::Column);
+                let old_name = self.expect_identifier()?;
+                self.expect_keyword(Keyword::To)?;
+                let new_name = self.expect_identifier()?;
+                AlterTableAction::RenameColumn { old_name, new_name }
+            }
+        }else {
+            return Err(format!(
+                "Expected ADD, DROP, or RENAME in ALTER TABLE, found {:?}",
+                self.peek()
+            ));
+        };
+
+        Ok(AlterTableStmt { table, action })
     }
 
     fn parse_update(&mut self) -> Result<UpdateStmt, String> {
@@ -567,7 +541,74 @@ impl Parser {
         self.consume_keyword(Keyword::Transaction);
         Ok(Statement::Rollback)
     }
+
+    fn parse_column_def(&mut self) -> Result<ColumnDef, String>{
+        let name = self.expect_identifier()?;
+        let data_type = match self.advance(){
+            Token::Keyword(Keyword::Int) => DataType::Int,
+            Token::Keyword(Keyword::Text) => DataType::Text,
+            Token::Keyword(Keyword::Bool) => DataType::Bool,
+            Token::Identifier(type_name) if type_name.eq_ignore_ascii_case("EMAIL") => {
+                DataType::Email
+            }
+            Token::Identifier(type_name) if type_name.eq_ignore_ascii_case("UUID") => {
+                DataType::Uuid
+            }
+            other => return Err(format!("Expected column data type, found {:?}", other)),
+        };
+        let mut is_primary_key = false;
+        let mut is_nullable = true;
+        let mut is_unique = false;
+        let mut auto_increment = false;
+        let mut foreign_key = None;
+        loop {
+            if self.consume_keyword(Keyword::Primary) {
+                self.expect_keyword(Keyword::Key)?;
+                is_primary_key = true;
+                is_nullable = false;
+            } else if self.consume_keyword(Keyword::Not) {
+                self.expect_keyword(Keyword::Null)?;
+                is_nullable = false;
+            } else if self.consume_keyword(Keyword::Null) {
+                is_nullable = true;
+            } else if self.consume_keyword(Keyword::Unique) {
+                is_unique = true;
+            } else if self.consume_keyword(Keyword::AutoIncrement) {
+                if auto_increment {
+                    return Err("AUTOINCREMENT may only be specified once".into());
+                }
+                auto_increment = true;
+            } else if self.consume_keyword(Keyword::References) {
+                if foreign_key.is_some() {
+                    return Err("a column may have only one REFERENCES constraint".into());
+                }
+                let referenced_table = self.expect_identifier()?;
+                self.expect_token(Token::LParen)?;
+                let referenced_column = self.expect_identifier()?;
+                self.expect_token(Token::RParen)?;
+                foreign_key = Some(ForeignKeyDef {
+                    table: referenced_table,
+                    column: referenced_column,
+                });
+            } else {
+                break;
+            }
+        }
+
+        Ok(ColumnDef {
+            name,
+            data_type,
+            is_primary_key,
+            is_nullable,
+            is_unique,
+            auto_increment,
+            foreign_key,
+        })
+    }
 }
+
+
+
 fn prefix_binding_power(op: UnaryOperator) -> ((), u8) {
     match op {
         UnaryOperator::Not => ((), 5),

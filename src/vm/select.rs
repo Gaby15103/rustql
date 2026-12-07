@@ -1,6 +1,6 @@
 use super::expressions;
-use crate::btree::Cursor;
-use crate::error::{RustqlError, StatementError, StorageError};
+use crate::btree::{Cursor, LeafNode};
+use crate::error::{RustqlError, StatementError};
 use crate::sql_parser::{Expr, LiteralValue, SelectItem, SelectStmt};
 use crate::storage::{Database, Row, TableEntry, TableSchema, Value};
 use std::cmp::Ordering;
@@ -16,6 +16,34 @@ pub(crate) fn execute_select(
         .ok_or(StatementError::TableNotFound)?
         .clone();
 
+    if statement.limit.is_some()
+        && statement.joins.is_empty()
+        && statement.group_by.is_empty()
+        && statement.having.is_none()
+        && statement.order_by.is_none()
+        && !statement.columns.iter().any(select_item_has_aggregate)
+    {
+        return execute_limited_table_scan(statement, database, &base_entry);
+    }
+    if statement.limit.is_some()
+        && statement.joins.len() == 1
+        && statement.group_by.is_empty()
+        && statement.having.is_none()
+        && statement.order_by.is_none()
+        && !statement.columns.iter().any(select_item_has_aggregate)
+    {
+        return execute_limited_join_scan(statement, database, &base_entry);
+    }
+    if statement.limit.is_some()
+        && statement.joins.is_empty()
+        && statement.order_by.is_some()
+        && statement.group_by.is_empty()
+        && statement.having.is_none()
+        && !statement.columns.iter().any(select_item_has_aggregate)
+    {
+        return execute_limited_ordered_table_scan(statement, database, &base_entry);
+    }
+
     let base_rows = read_base_rows(database, &base_entry)?;
     let base_qualifier = statement
         .from_alias
@@ -25,13 +53,7 @@ pub(crate) fn execute_select(
     let mut joined_schemas = vec![base_entry.schema.clone()];
     let mut combined_rows: Vec<Vec<(String, TableSchema, Row)>> = base_rows
         .into_iter()
-        .map(|row| {
-            vec![(
-                base_qualifier.clone(),
-                base_entry.schema.clone(),
-                row,
-            )]
-        })
+        .map(|row| vec![(base_qualifier.clone(), base_entry.schema.clone(), row)])
         .collect();
 
     for join in &statement.joins {
@@ -60,17 +82,13 @@ pub(crate) fn execute_select(
                     right_row.clone(),
                 ));
 
-                if evaluate_join_expression(&join.on, &combined)?
-                    == Value::Bool(true)
-                {
+                if evaluate_join_expression(&join.on, &combined)? == Value::Bool(true) {
                     next_rows.push(combined);
                     matched = true;
                 }
             }
 
-            if join.join_type == crate::sql_parser::JoinType::Left
-                && !matched
-            {
+            if join.join_type == crate::sql_parser::JoinType::Left && !matched {
                 let mut combined = left.clone();
                 combined.push((
                     join_qualifier.clone(),
@@ -89,9 +107,7 @@ pub(crate) fn execute_select(
         let mut filtered = Vec::new();
 
         for combined in combined_rows {
-            if evaluate_join_expression(where_clause, &combined)?
-                == Value::Bool(true)
-            {
+            if evaluate_join_expression(where_clause, &combined)? == Value::Bool(true) {
                 filtered.push(combined);
             }
         }
@@ -107,15 +123,19 @@ pub(crate) fn execute_select(
                 base_entry.schema.clone(),
                 null_row(&base_entry.schema),
             ))
-            .chain(statement.joins.iter().zip(joined_schemas.iter().skip(1)).map(
-                |(join, schema)| {
-                    (
-                        join.alias.as_deref().unwrap_or(&schema.name).to_string(),
-                        schema.clone(),
-                        null_row(schema),
-                    )
-                },
-            ))
+            .chain(
+                statement
+                    .joins
+                    .iter()
+                    .zip(joined_schemas.iter().skip(1))
+                    .map(|(join, schema)| {
+                        (
+                            join.alias.as_deref().unwrap_or(&schema.name).to_string(),
+                            schema.clone(),
+                            null_row(schema),
+                        )
+                    }),
+            )
             .collect(),
         );
     }
@@ -125,7 +145,9 @@ pub(crate) fn execute_select(
             match item {
                 SelectItem::Wildcard => {}
                 SelectItem::Expr(expression)
-                | SelectItem::AliasedExpr { expr: expression, .. } => {
+                | SelectItem::AliasedExpr {
+                    expr: expression, ..
+                } => {
                     validate_expression_columns(expression, row)?;
                 }
             }
@@ -145,23 +167,14 @@ pub(crate) fn execute_select(
         }
     }
 
-    let has_aggregate = statement
-        .columns
-        .iter()
-        .any(select_item_has_aggregate)
-        || statement
-            .having
-            .as_ref()
-            .is_some_and(contains_aggregate)
+    let has_aggregate = statement.columns.iter().any(select_item_has_aggregate)
+        || statement.having.as_ref().is_some_and(contains_aggregate)
         || statement
             .order_by
             .as_ref()
             .is_some_and(|order_by| contains_aggregate(&order_by.expression));
 
-    if statement.having.is_some()
-        && statement.group_by.is_empty()
-        && !has_aggregate
-    {
+    if statement.having.is_some() && statement.group_by.is_empty() && !has_aggregate {
         return Err(StatementError::UnsupportedExpression.into());
     }
 
@@ -212,22 +225,21 @@ pub(crate) fn execute_select(
 
     if let Some(order_by) = &statement.order_by {
         for group in &groups {
-            evaluate_order_expression(
-                &order_by.expression,
-                group,
-                &base_qualifier,
-            )?;
+            evaluate_order_expression(&order_by.expression, group, &base_qualifier)?;
         }
         groups.sort_by(|left, right| {
-            let left_value =
-                evaluate_order_expression(&order_by.expression, left, &base_qualifier);
+            let left_value = evaluate_order_expression(&order_by.expression, left, &base_qualifier);
             let right_value =
                 evaluate_order_expression(&order_by.expression, right, &base_qualifier);
             let ordering = match (left_value, right_value) {
                 (Ok(left), Ok(right)) => compare_projected_values(&left, &right),
                 _ => Ordering::Equal,
             };
-            if order_by.descending { ordering.reverse() } else { ordering }
+            if order_by.descending {
+                ordering.reverse()
+            } else {
+                ordering
+            }
         });
     }
 
@@ -245,18 +257,346 @@ pub(crate) fn execute_select(
     Ok(QueryResult { columns, rows })
 }
 
-fn read_base_rows(
+fn execute_limited_table_scan(
+    statement: &SelectStmt,
     database: &mut Database,
     entry: &TableEntry,
-) -> Result<Vec<Row>, RustqlError> {
+) -> Result<QueryResult, RustqlError> {
+    let qualifier = statement
+        .from_alias
+        .as_deref()
+        .unwrap_or(&entry.schema.name)
+        .to_owned();
+    let validation_row = vec![(
+        qualifier.clone(),
+        entry.schema.clone(),
+        null_row(&entry.schema),
+    )];
+
+    for item in &statement.columns {
+        match item {
+            SelectItem::Wildcard => {}
+            SelectItem::Expr(expression)
+            | SelectItem::AliasedExpr {
+                expr: expression, ..
+            } => validate_expression_columns(expression, &validation_row)?,
+        }
+    }
+    if let Some(condition) = &statement.where_clause {
+        validate_expression_columns(condition, &validation_row)?;
+    }
+
+    let columns = output_column_names(statement, std::slice::from_ref(&entry.schema))?;
+    let limit = statement.limit.unwrap_or_default();
+    let mut rows = Vec::with_capacity(limit.min(1024));
+
+    if limit > 0 {
+        if let Some(key) = statement
+            .where_clause
+            .as_ref()
+            .and_then(|condition| primary_key_equality(condition, &entry.schema))
+        {
+            let mut cursor = Cursor::find(&mut database.pager, entry.root_page_num, key)?;
+            let found = if cursor.end_of_table {
+                false
+            } else {
+                let page = cursor.pager.get_page(cursor.page_num)?;
+                LeafNode::new(page.as_mut()).key(cursor.cell_num) == key
+            };
+            if found {
+                let bytes = cursor.value()?.to_vec();
+                let row = Row::from_bytes_var(&bytes, &entry.schema, cursor.pager)?;
+                let combined = vec![(qualifier, entry.schema.clone(), row)];
+                let matches = match &statement.where_clause {
+                    Some(condition) => {
+                        evaluate_join_expression(condition, &combined)? == Value::Bool(true)
+                    }
+                    None => true,
+                };
+                if matches {
+                    rows.push(project_grouped_row(statement, &[combined])?);
+                }
+            }
+            return Ok(QueryResult { columns, rows });
+        }
+
+        let mut cursor = Cursor::table_start(&mut database.pager, entry.root_page_num)?;
+
+        while !cursor.end_of_table && rows.len() < limit {
+            let bytes = cursor.value()?.to_vec();
+            let row = Row::from_bytes_var(&bytes, &entry.schema, cursor.pager)?;
+            let combined = vec![(qualifier.clone(), entry.schema.clone(), row)];
+
+            let matches = match &statement.where_clause {
+                Some(condition) => {
+                    evaluate_join_expression(condition, &combined)? == Value::Bool(true)
+                }
+                None => true,
+            };
+
+            if matches {
+                rows.push(project_grouped_row(statement, &[combined])?);
+            }
+            cursor.advance()?;
+        }
+    }
+
+    Ok(QueryResult { columns, rows })
+}
+
+fn primary_key_equality(expression: &Expr, schema: &TableSchema) -> Option<u32> {
+    let primary_key_index = schema.primary_key_index?;
+    let primary_key_name = &schema.columns.get(primary_key_index)?.name;
+    match expression {
+        Expr::BinaryOp {
+            left,
+            op: crate::sql_parser::BinaryOperator::Eq,
+            right,
+        } => {
+            let (column, literal) = match (&**left, &**right) {
+                (Expr::Identifier(column), Expr::Literal(LiteralValue::Integer(value))) => {
+                    (column, *value)
+                }
+                (Expr::Literal(LiteralValue::Integer(value)), Expr::Identifier(column)) => {
+                    (column, *value)
+                }
+                _ => return None,
+            };
+            if column.eq_ignore_ascii_case(primary_key_name) {
+                u32::try_from(literal).ok()
+            } else {
+                None
+            }
+        }
+        Expr::BinaryOp {
+            left,
+            op: crate::sql_parser::BinaryOperator::And,
+            right,
+        } => primary_key_equality(left, schema).or_else(|| primary_key_equality(right, schema)),
+        _ => None,
+    }
+}
+
+fn execute_limited_join_scan(
+    statement: &SelectStmt,
+    database: &mut Database,
+    left_entry: &TableEntry,
+) -> Result<QueryResult, RustqlError> {
+    let join = &statement.joins[0];
+    let right_entry = database
+        .table(&join.table)
+        .ok_or(StatementError::TableNotFound)?
+        .clone();
+    let left_qualifier = statement
+        .from_alias
+        .as_deref()
+        .unwrap_or(&left_entry.schema.name)
+        .to_owned();
+    let right_qualifier = join
+        .alias
+        .as_deref()
+        .unwrap_or(&right_entry.schema.name)
+        .to_owned();
+    let validation_row = vec![
+        (
+            left_qualifier.clone(),
+            left_entry.schema.clone(),
+            null_row(&left_entry.schema),
+        ),
+        (
+            right_qualifier.clone(),
+            right_entry.schema.clone(),
+            null_row(&right_entry.schema),
+        ),
+    ];
+
+    for item in &statement.columns {
+        match item {
+            SelectItem::Wildcard => {}
+            SelectItem::Expr(expression)
+            | SelectItem::AliasedExpr {
+                expr: expression, ..
+            } => validate_expression_columns(expression, &validation_row)?,
+        }
+    }
+    validate_expression_columns(&join.on, &validation_row)?;
+    if let Some(condition) = &statement.where_clause {
+        validate_expression_columns(condition, &validation_row)?;
+    }
+
+    let schemas = vec![left_entry.schema.clone(), right_entry.schema.clone()];
+    let columns = output_column_names(statement, &schemas)?;
+    let limit = statement.limit.unwrap_or_default();
+    let mut rows = Vec::with_capacity(limit.min(1024));
+    if limit == 0 {
+        return Ok(QueryResult { columns, rows });
+    }
+
+    let mut left_cursor = Cursor::table_start(&mut database.pager, left_entry.root_page_num)?;
+    while !left_cursor.end_of_table && rows.len() < limit {
+        let left_page = left_cursor.page_num;
+        let left_cell = left_cursor.cell_num;
+        let left_bytes = left_cursor.value()?.to_vec();
+        let left_row =
+            Row::from_bytes_var(&left_bytes, &left_entry.schema, left_cursor.pager)?;
+        drop(left_cursor);
+
+        let mut matched = false;
+        let mut right_cursor = Cursor::table_start(&mut database.pager, right_entry.root_page_num)?;
+        while !right_cursor.end_of_table && rows.len() < limit {
+            let right_bytes = right_cursor.value()?.to_vec();
+            let right_row = Row::from_bytes_var(
+                &right_bytes,
+                &right_entry.schema,
+                right_cursor.pager,
+            )?;
+            let combined = vec![
+                (
+                    left_qualifier.clone(),
+                    left_entry.schema.clone(),
+                    left_row.clone(),
+                ),
+                (
+                    right_qualifier.clone(),
+                    right_entry.schema.clone(),
+                    right_row,
+                ),
+            ];
+            if evaluate_join_expression(&join.on, &combined)? == Value::Bool(true) {
+                matched = true;
+                let passes_where = match &statement.where_clause {
+                    Some(condition) => {
+                        evaluate_join_expression(condition, &combined)? == Value::Bool(true)
+                    }
+                    None => true,
+                };
+                if passes_where {
+                    rows.push(project_grouped_row(statement, &[combined])?);
+                }
+            }
+            right_cursor.advance()?;
+        }
+        drop(right_cursor);
+
+        if join.join_type == crate::sql_parser::JoinType::Left && !matched && rows.len() < limit {
+            let combined = vec![
+                (left_qualifier.clone(), left_entry.schema.clone(), left_row),
+                (
+                    right_qualifier.clone(),
+                    right_entry.schema.clone(),
+                    null_row(&right_entry.schema),
+                ),
+            ];
+            let passes_where = match &statement.where_clause {
+                Some(condition) => {
+                    evaluate_join_expression(condition, &combined)? == Value::Bool(true)
+                }
+                None => true,
+            };
+            if passes_where {
+                rows.push(project_grouped_row(statement, &[combined])?);
+            }
+        }
+
+        left_cursor = Cursor {
+            pager: &mut database.pager,
+            page_num: left_page,
+            cell_num: left_cell,
+            end_of_table: false,
+        };
+        left_cursor.advance()?;
+    }
+
+    Ok(QueryResult { columns, rows })
+}
+
+fn execute_limited_ordered_table_scan(
+    statement: &SelectStmt,
+    database: &mut Database,
+    entry: &TableEntry,
+) -> Result<QueryResult, RustqlError> {
+    let qualifier = statement
+        .from_alias
+        .as_deref()
+        .unwrap_or(&entry.schema.name)
+        .to_owned();
+    let validation_row = vec![(
+        qualifier.clone(),
+        entry.schema.clone(),
+        null_row(&entry.schema),
+    )];
+    for item in &statement.columns {
+        match item {
+            SelectItem::Wildcard => {}
+            SelectItem::Expr(expression)
+            | SelectItem::AliasedExpr {
+                expr: expression, ..
+            } => validate_expression_columns(expression, &validation_row)?,
+        }
+    }
+    if let Some(condition) = &statement.where_clause {
+        validate_expression_columns(condition, &validation_row)?;
+    }
+    let order_by = statement
+        .order_by
+        .as_ref()
+        .ok_or(StatementError::UnsupportedExpression)?;
+    validate_order_expression(&order_by.expression, &validation_row, &qualifier)?;
+
+    let columns = output_column_names(statement, std::slice::from_ref(&entry.schema))?;
+    let limit = statement.limit.unwrap_or_default();
+    let mut ordered: Vec<(Value, Row)> = Vec::with_capacity(limit.min(1024));
+    if limit == 0 {
+        return Ok(QueryResult {
+            columns,
+            rows: Vec::new(),
+        });
+    }
+
+    let mut cursor = Cursor::table_start(&mut database.pager, entry.root_page_num)?;
+    while !cursor.end_of_table {
+        let bytes = cursor.value()?.to_vec();
+        let row = Row::from_bytes_var(&bytes, &entry.schema, cursor.pager)?;
+        let combined = vec![(qualifier.clone(), entry.schema.clone(), row)];
+        let matches = match &statement.where_clause {
+            Some(condition) => evaluate_join_expression(condition, &combined)? == Value::Bool(true),
+            None => true,
+        };
+        if matches {
+            let key =
+                evaluate_order_expression(&order_by.expression, &[combined.clone()], &qualifier)?;
+            let projected = project_grouped_row(statement, &[combined])?;
+            let insertion_index = ordered
+                .binary_search_by(|(existing, _)| {
+                    let ordering = compare_projected_values(existing, &key);
+                    if order_by.descending {
+                        ordering.reverse()
+                    } else {
+                        ordering
+                    }
+                })
+                .unwrap_or_else(|index| index);
+            ordered.insert(insertion_index, (key, projected));
+            if ordered.len() > limit {
+                ordered.pop();
+            }
+        }
+        cursor.advance()?;
+    }
+
+    Ok(QueryResult {
+        columns,
+        rows: ordered.into_iter().map(|(_, row)| row).collect(),
+    })
+}
+
+fn read_base_rows(database: &mut Database, entry: &TableEntry) -> Result<Vec<Row>, RustqlError> {
     let mut rows = Vec::new();
-    let mut cursor =
-        Cursor::table_start(&mut database.pager, entry.root_page_num)?;
+    let mut cursor = Cursor::table_start(&mut database.pager, entry.root_page_num)?;
 
     while !cursor.end_of_table {
-        let bytes = cursor.value()?;
-        let row = Row::from_bytes(bytes, &entry.schema)
-            .map_err(StorageError::Row)?;
+        let bytes = cursor.value()?.to_vec();
+        let row = Row::from_bytes_var(&bytes, &entry.schema, cursor.pager)?;
 
         rows.push(row);
         cursor.advance()?;
@@ -283,10 +623,7 @@ fn output_column_names(
             SelectItem::Expr(Expr::Identifier(name)) => {
                 columns.push(name.clone());
             }
-            SelectItem::Expr(Expr::QualifiedIdentifier {
-                                 table,
-                                 column,
-                             }) => {
+            SelectItem::Expr(Expr::QualifiedIdentifier { table, column }) => {
                 columns.push(format!("{table}.{column}"));
             }
             SelectItem::Expr(_) => {
@@ -314,8 +651,7 @@ fn joined_value(
 ) -> Result<Value, StatementError> {
     for (table, schema, row) in combined {
         if table.eq_ignore_ascii_case(table_name) {
-            let index =
-                expressions::column_index(schema, column_name)?;
+            let index = expressions::column_index(schema, column_name)?;
 
             return Ok(row.values[index].clone());
         }
@@ -329,15 +665,9 @@ fn evaluate_join_expression(
     combined: &[(String, TableSchema, Row)],
 ) -> Result<Value, StatementError> {
     match expression {
-        Expr::Literal(LiteralValue::Integer(value)) => {
-            Ok(Value::Integer(*value))
-        }
-        Expr::Literal(LiteralValue::String(value)) => {
-            Ok(Value::Text(value.clone()))
-        }
-        Expr::Literal(LiteralValue::Boolean(value)) => {
-            Ok(Value::Bool(*value))
-        }
+        Expr::Literal(LiteralValue::Integer(value)) => Ok(Value::Integer(*value)),
+        Expr::Literal(LiteralValue::String(value)) => Ok(Value::Text(value.clone())),
+        Expr::Literal(LiteralValue::Boolean(value)) => Ok(Value::Bool(*value)),
         Expr::Literal(LiteralValue::Null) => Ok(Value::Null),
         Expr::Identifier(name) => {
             let mut found = None;
@@ -345,9 +675,7 @@ fn evaluate_join_expression(
             for (_table_name, schema, row) in combined {
                 if let Ok(index) = expressions::column_index(schema, name) {
                     if found.is_some() {
-                        return Err(
-                            StatementError::AmbiguousColumn(name.clone()).into(),
-                        );
+                        return Err(StatementError::AmbiguousColumn(name.clone()).into());
                     }
 
                     found = Some(row.values[index].clone());
@@ -356,53 +684,34 @@ fn evaluate_join_expression(
 
             found.ok_or(StatementError::ColumnNotFound.into())
         }
-        Expr::QualifiedIdentifier { table, column } => {
-            joined_value(combined, table, column)
-        }
+        Expr::QualifiedIdentifier { table, column } => joined_value(combined, table, column),
         Expr::UnaryOp { op, expr } => {
-            let value =
-                evaluate_join_expression(expr, combined)?;
+            let value = evaluate_join_expression(expr, combined)?;
 
             match op {
-                crate::sql_parser::UnaryOperator::Not => {
-                    match value {
-                        Value::Bool(value) => {
-                            Ok(Value::Bool(!value))
-                        }
-                        Value::Null => Ok(Value::Null),
-                        _ => Err(
-                            StatementError::UnsupportedExpression
-                        ),
-                    }
-                }
-                crate::sql_parser::UnaryOperator::Minus => {
-                    match value {
-                        Value::Integer(value) => value
-                            .checked_neg()
-                            .map(Value::Integer)
-                            .ok_or(
-                                StatementError::UnsupportedExpression,
-                            ),
-                        Value::Null => Ok(Value::Null),
-                        _ => Err(
-                            StatementError::UnsupportedExpression
-                        ),
-                    }
-                }
+                crate::sql_parser::UnaryOperator::Not => match value {
+                    Value::Bool(value) => Ok(Value::Bool(!value)),
+                    Value::Null => Ok(Value::Null),
+                    _ => Err(StatementError::UnsupportedExpression),
+                },
+                crate::sql_parser::UnaryOperator::Minus => match value {
+                    Value::Integer(value) => value
+                        .checked_neg()
+                        .map(Value::Integer)
+                        .ok_or(StatementError::UnsupportedExpression),
+                    Value::Null => Ok(Value::Null),
+                    _ => Err(StatementError::UnsupportedExpression),
+                },
             }
         }
         Expr::BinaryOp { left, op, right } => {
-            let left =
-                evaluate_join_expression(left, combined)?;
-            let right =
-                evaluate_join_expression(right, combined)?;
+            let left = evaluate_join_expression(left, combined)?;
+            let right = evaluate_join_expression(right, combined)?;
 
             if left == Value::Null || right == Value::Null {
                 return match op {
                     crate::sql_parser::BinaryOperator::Eq
-                    | crate::sql_parser::BinaryOperator::NotEq => {
-                        Ok(Value::Bool(false))
-                    }
+                    | crate::sql_parser::BinaryOperator::NotEq => Ok(Value::Bool(false)),
 
                     crate::sql_parser::BinaryOperator::And => {
                         if left == Value::Bool(false) || right == Value::Bool(false) {
@@ -434,67 +743,38 @@ fn evaluate_join_expression(
             }
 
             match op {
-                crate::sql_parser::BinaryOperator::And => {
-                    match (left, right) {
-                        (Value::Bool(left), Value::Bool(right)) => {
-                            Ok(Value::Bool(left && right))
-                        }
-                        _ => Err(
-                            StatementError::UnsupportedExpression
-                        ),
-                    }
-                }
-                crate::sql_parser::BinaryOperator::Or => {
-                    match (left, right) {
-                        (Value::Bool(left), Value::Bool(right)) => {
-                            Ok(Value::Bool(left || right))
-                        }
-                        _ => Err(
-                            StatementError::UnsupportedExpression
-                        ),
-                    }
-                }
-                crate::sql_parser::BinaryOperator::Eq => {
-                    Ok(Value::Bool(left == right))
-                }
-                crate::sql_parser::BinaryOperator::NotEq => {
-                    Ok(Value::Bool(left != right))
-                }
+                crate::sql_parser::BinaryOperator::And => match (left, right) {
+                    (Value::Bool(left), Value::Bool(right)) => Ok(Value::Bool(left && right)),
+                    _ => Err(StatementError::UnsupportedExpression),
+                },
+                crate::sql_parser::BinaryOperator::Or => match (left, right) {
+                    (Value::Bool(left), Value::Bool(right)) => Ok(Value::Bool(left || right)),
+                    _ => Err(StatementError::UnsupportedExpression),
+                },
+                crate::sql_parser::BinaryOperator::Eq => Ok(Value::Bool(left == right)),
+                crate::sql_parser::BinaryOperator::NotEq => Ok(Value::Bool(left != right)),
                 crate::sql_parser::BinaryOperator::Lt
                 | crate::sql_parser::BinaryOperator::Gt
                 | crate::sql_parser::BinaryOperator::LtEq
                 | crate::sql_parser::BinaryOperator::GtEq => {
-                    let Some(ordering) =
-                        compare_projected_values_optional(
-                            &left,
-                            &right,
-                        )?
-                    else {
+                    let Some(ordering) = compare_projected_values_optional(&left, &right)? else {
                         return Ok(Value::Null);
                     };
 
                     let result = match op {
-                        crate::sql_parser::BinaryOperator::Lt => {
-                            ordering == Ordering::Less
-                        }
-                        crate::sql_parser::BinaryOperator::Gt => {
-                            ordering == Ordering::Greater
-                        }
-                        crate::sql_parser::BinaryOperator::LtEq => {
-                            ordering != Ordering::Greater
-                        }
-                        crate::sql_parser::BinaryOperator::GtEq => {
-                            ordering != Ordering::Less
-                        }
+                        crate::sql_parser::BinaryOperator::Lt => ordering == Ordering::Less,
+                        crate::sql_parser::BinaryOperator::Gt => ordering == Ordering::Greater,
+                        crate::sql_parser::BinaryOperator::LtEq => ordering != Ordering::Greater,
+                        crate::sql_parser::BinaryOperator::GtEq => ordering != Ordering::Less,
                         _ => unreachable!(),
                     };
 
                     Ok(Value::Bool(result))
                 }
                 crate::sql_parser::BinaryOperator::Like => match (left, right) {
-                    (Value::Text(value), Value::Text(pattern)) => Ok(Value::Bool(
-                        expressions::like_matches(&value, &pattern),
-                    )),
+                    (Value::Text(value), Value::Text(pattern)) => {
+                        Ok(Value::Bool(expressions::like_matches(&value, &pattern)))
+                    }
                     (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
                     _ => Err(StatementError::UnsupportedExpression),
                 },
@@ -502,37 +782,21 @@ fn evaluate_join_expression(
                 | crate::sql_parser::BinaryOperator::Minus
                 | crate::sql_parser::BinaryOperator::Star
                 | crate::sql_parser::BinaryOperator::Slash => {
-                    let (Value::Integer(left), Value::Integer(right)) =
-                        (left, right)
-                    else {
-                        return Err(
-                            StatementError::UnsupportedExpression
-                        );
+                    let (Value::Integer(left), Value::Integer(right)) = (left, right) else {
+                        return Err(StatementError::UnsupportedExpression);
                     };
 
                     let result = match op {
-                        crate::sql_parser::BinaryOperator::Plus => {
-                            left.checked_add(right)
+                        crate::sql_parser::BinaryOperator::Plus => left.checked_add(right),
+                        crate::sql_parser::BinaryOperator::Minus => left.checked_sub(right),
+                        crate::sql_parser::BinaryOperator::Star => left.checked_mul(right),
+                        crate::sql_parser::BinaryOperator::Slash if right != 0 => {
+                            left.checked_div(right)
                         }
-                        crate::sql_parser::BinaryOperator::Minus => {
-                            left.checked_sub(right)
-                        }
-                        crate::sql_parser::BinaryOperator::Star => {
-                            left.checked_mul(right)
-                        }
-                        crate::sql_parser::BinaryOperator::Slash
-                        if right != 0 =>
-                            {
-                                left.checked_div(right)
-                            }
-                        crate::sql_parser::BinaryOperator::Slash => {
-                            None
-                        }
+                        crate::sql_parser::BinaryOperator::Slash => None,
                         _ => unreachable!(),
                     }
-                        .ok_or(
-                            StatementError::UnsupportedExpression,
-                        )?;
+                    .ok_or(StatementError::UnsupportedExpression)?;
 
                     Ok(Value::Integer(result))
                 }
@@ -548,23 +812,14 @@ fn evaluate_join_expression(
     }
 }
 
-fn compare_projected_values(
-    left: &Value,
-    right: &Value,
-) -> Ordering {
+fn compare_projected_values(left: &Value, right: &Value) -> Ordering {
     match (left, right) {
         (Value::Null, Value::Null) => Ordering::Equal,
         (Value::Null, _) => Ordering::Greater,
         (_, Value::Null) => Ordering::Less,
-        (Value::Integer(left), Value::Integer(right)) => {
-            left.cmp(right)
-        }
-        (Value::Text(left), Value::Text(right)) => {
-            left.cmp(right)
-        }
-        (Value::Bool(left), Value::Bool(right)) => {
-            left.cmp(right)
-        }
+        (Value::Integer(left), Value::Integer(right)) => left.cmp(right),
+        (Value::Text(left), Value::Text(right)) => left.cmp(right),
+        (Value::Bool(left), Value::Bool(right)) => left.cmp(right),
         _ => Ordering::Equal,
     }
 }
@@ -575,15 +830,9 @@ fn compare_projected_values_optional(
 ) -> Result<Option<Ordering>, StatementError> {
     match (left, right) {
         (Value::Null, _) | (_, Value::Null) => Ok(None),
-        (Value::Integer(left), Value::Integer(right)) => {
-            Ok(Some(left.cmp(right)))
-        }
-        (Value::Text(left), Value::Text(right)) => {
-            Ok(Some(left.cmp(right)))
-        }
-        (Value::Bool(left), Value::Bool(right)) => {
-            Ok(Some(left.cmp(right)))
-        }
+        (Value::Integer(left), Value::Integer(right)) => Ok(Some(left.cmp(right))),
+        (Value::Text(left), Value::Text(right)) => Ok(Some(left.cmp(right))),
+        (Value::Bool(left), Value::Bool(right)) => Ok(Some(left.cmp(right))),
         _ => Err(StatementError::UnsupportedExpression),
     }
 }
@@ -619,7 +868,9 @@ fn select_item_has_aggregate(item: &SelectItem) -> bool {
     match item {
         SelectItem::Wildcard => false,
         SelectItem::Expr(expression)
-        | SelectItem::AliasedExpr { expr: expression, .. } => contains_aggregate(expression),
+        | SelectItem::AliasedExpr {
+            expr: expression, ..
+        } => contains_aggregate(expression),
     }
 }
 
@@ -629,9 +880,7 @@ fn contains_aggregate(expression: &Expr) -> bool {
             is_aggregate_name(name) || args.iter().any(contains_aggregate)
         }
         Expr::UnaryOp { expr, .. } => contains_aggregate(expr),
-        Expr::BinaryOp { left, right, .. } => {
-            contains_aggregate(left) || contains_aggregate(right)
-        }
+        Expr::BinaryOp { left, right, .. } => contains_aggregate(left) || contains_aggregate(right),
         _ => false,
     }
 }
@@ -664,7 +913,9 @@ fn validate_grouped_projection(
                 return Err(StatementError::UnsupportedExpression);
             }
             SelectItem::Expr(expression)
-            | SelectItem::AliasedExpr { expr: expression, .. } => {
+            | SelectItem::AliasedExpr {
+                expr: expression, ..
+            } => {
                 validate_grouped_expression(expression, &grouped_columns)?;
             }
         }
@@ -682,7 +933,9 @@ fn validate_grouped_projection(
             match item {
                 SelectItem::Wildcard => {}
                 SelectItem::Expr(expression)
-                | SelectItem::AliasedExpr { expr: expression, .. } => {
+                | SelectItem::AliasedExpr {
+                    expr: expression, ..
+                } => {
                     validate_expression_columns(expression, row)?;
                 }
             }
@@ -924,10 +1177,13 @@ fn evaluate_aggregate(
 
     match name.to_ascii_uppercase().as_str() {
         "SUM" | "AVG" => {
-            let sum = values.iter().try_fold(0i64, |sum, value| match value {
-                Value::Integer(value) => sum.checked_add(*value),
-                _ => None,
-            }).ok_or(StatementError::UnsupportedExpression)?;
+            let sum = values
+                .iter()
+                .try_fold(0i64, |sum, value| match value {
+                    Value::Integer(value) => sum.checked_add(*value),
+                    _ => None,
+                })
+                .ok_or(StatementError::UnsupportedExpression)?;
             if name.eq_ignore_ascii_case("AVG") {
                 Ok(Value::Integer(sum / values.len() as i64))
             } else {
@@ -981,9 +1237,9 @@ fn evaluate_binary_values(
         Op::Eq => Ok(Value::Bool(left == right)),
         Op::NotEq => Ok(Value::Bool(left != right)),
         Op::Like => match (left, right) {
-            (Value::Text(value), Value::Text(pattern)) => Ok(Value::Bool(
-                expressions::like_matches(&value, &pattern),
-            )),
+            (Value::Text(value), Value::Text(pattern)) => {
+                Ok(Value::Bool(expressions::like_matches(&value, &pattern)))
+            }
             _ => Err(StatementError::UnsupportedExpression),
         },
         Op::Lt | Op::Gt | Op::LtEq | Op::GtEq => {

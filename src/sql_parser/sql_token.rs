@@ -10,6 +10,8 @@ pub enum Token {
     Number(i64),
     /// Literal Values String
     StringLiteral(String),
+    /// Positional bind parameter, numbered from zero in source order.
+    Parameter(usize),
 
     /// Operators =
     Eq,
@@ -56,6 +58,11 @@ pub enum Keyword {
     Into,
     Values,
     Create,
+    Alter,
+    Add,
+    Column,
+    Rename,
+    To,
     Table,
     If,
     Exists,
@@ -100,6 +107,7 @@ pub enum Statement {
     Select(SelectStmt),
     Insert(InsertStmt),
     CreateTable(CreateTableStmt),
+    AlterTable(AlterTableStmt),
     Update(UpdateStmt),
     Delete(DeleteStmt),
     DropTable(DropTableStmt),
@@ -135,7 +143,6 @@ pub struct SelectStmt {
     pub order_by: Option<OrderBy>,
 }
 
-
 #[derive(Debug, PartialEq, Clone)]
 pub enum SelectItem {
     Wildcard,
@@ -155,6 +162,24 @@ pub struct CreateTableStmt {
     pub table: String,
     pub if_not_exists: bool,
     pub columns: Vec<ColumnDef>,
+}
+
+#[derive(Debug, PartialEq, Clone)]
+pub struct AlterTableStmt {
+    pub table: String,
+    pub action: AlterTableAction,
+}
+
+#[derive(Debug, PartialEq, Clone)]
+pub enum AlterTableAction {
+    /// ALTER TABLE t ADD [COLUMN] col_def
+    AddColumn(ColumnDef),
+    /// ALTER TABLE t DROP [COLUMN] col_name
+    DropColumn(String),
+    /// ALTER TABLE t RENAME [COLUMN] old_name TO new_name
+    RenameColumn { old_name: String, new_name: String },
+    /// ALTER TABLE t RENAME TO new_table_name
+    RenameTable(String),
 }
 
 #[derive(Debug, PartialEq, Clone)]
@@ -209,7 +234,7 @@ pub struct DropTableStmt {
 
 #[derive(Debug, PartialEq, Clone)]
 pub enum Expr {
-    Identifier(String),    // e.g., column name `age`
+    Identifier(String), // e.g., column name `age`
     QualifiedIdentifier {
         table: String,
         column: String,
@@ -273,6 +298,7 @@ impl Statement {
         matches!(
             self,
             Statement::CreateTable(_)
+                | Statement::AlterTable(_)
                 | Statement::Insert(_)
                 | Statement::Update(_)
                 | Statement::Delete(_)
@@ -280,7 +306,7 @@ impl Statement {
         )
     }
 
-    pub(crate) fn cois_transaction_control(&self) -> bool {
+    pub(crate) fn is_transaction_control(&self) -> bool {
         matches!(
             self,
             Statement::Begin | Statement::Commit | Statement::Rollback

@@ -57,6 +57,11 @@ pub const INTERNAL_NODE_SPACE_FOR_CELLS: usize = PAGE_SIZE - INTERNAL_NODE_HEADE
 pub const INTERNAL_NODE_MAX_CELLS: usize = INTERNAL_NODE_SPACE_FOR_CELLS / INTERNAL_NODE_CELL_SIZE;
 pub const INVALID_PAGE_NUM: u32 = u32::MAX;
 
+
+pub const LEAF_CELL_KEY_SIZE: usize = std::mem::size_of::<u32>();
+pub const LEAF_CELL_LEN_SIZE: usize = std::mem::size_of::<u32>();
+pub const LEAF_CELL_OVERHEAD: usize = LEAF_CELL_KEY_SIZE + LEAF_CELL_LEN_SIZE;
+
 pub fn get_node_type(page: &[u8]) -> NodeType {
     match page[NODE_TYPE_OFFSET] {
         0 => NodeType::Internal,
@@ -201,11 +206,18 @@ impl<'a> Cursor<'a> {
     }
 
     pub fn value(&mut self) -> Result<&mut [u8], StorageError> {
-        let page = self.pager.get_page(self.page_num)?;
-        let offset =
-            LEAF_NODE_HEADER_SIZE + self.cell_num * LEAF_NODE_CELL_SIZE + LEAF_NODE_VALUE_OFFSET;
+        let (val_start, val_end) = {
+            let page = self.pager.get_page(self.page_num)?;
+            let leaf = LeafNode::new(page.as_mut());
+            let (cell_start, _key, val_slice) = leaf.cell_at(self.cell_num)?;
+            let val_len = val_slice.len();
+            let val_start = cell_start + LEAF_CELL_OVERHEAD;
+            let val_end = val_start + val_len;
+            (val_start, val_end)
+        };
 
-        Ok(&mut page[offset..offset + LEAF_NODE_VALUE_SIZE])
+        let page = self.pager.get_page(self.page_num)?;
+        Ok(&mut page.as_mut()[val_start..val_end])
     }
 
     pub fn advance(&mut self) -> Result<(), StorageError> {
@@ -244,6 +256,114 @@ impl<'a> LeafNode<'a> {
         set_node_root(self.page, false);
         self.set_num_cells(0);
         self.set_next_leaf(0);
+    }
+
+    pub fn cell_at(&self, cell_num: usize) -> Result<(usize, u32, &[u8]), StorageError> {
+        let num_cells = self.num_cells() as usize;
+        if cell_num >= num_cells {
+            return Err(StorageError::InvalidPage);
+        }
+
+        let mut offset = LEAF_NODE_HEADER_SIZE;
+        for i in 0..=cell_num {
+            if offset + LEAF_CELL_OVERHEAD > self.page.len() {
+                return Err(StorageError::InvalidPage);
+            }
+            let key = u32::from_ne_bytes(
+                self.page[offset..offset + LEAF_CELL_KEY_SIZE]
+                .try_into()
+                .unwrap(),
+            );
+            let val_len = u32::from_ne_bytes(
+                self.page[offset + LEAF_CELL_KEY_SIZE..offset + LEAF_CELL_OVERHEAD]
+                .try_into()
+                .unwrap(),
+            ) as usize;
+            let val_start = offset + LEAF_CELL_OVERHEAD;
+            let val_end = val_start
+                .checked_add(val_len)
+                .ok_or(StorageError::InvalidPage)?;
+            if val_end > self.page.len() {
+                return Err(StorageError::InvalidPage);
+            }
+            if i == cell_num {
+                return Ok((offset, key, &self.page[val_start..val_end]));
+            }
+            offset = val_end;
+        }
+
+        Err(StorageError::InvalidPage)
+    }
+    pub fn used_cell_bytes(&self) -> Result<usize, StorageError> {
+        let num_cells = self.num_cells() as usize;
+        let mut offset = LEAF_NODE_HEADER_SIZE;
+        for _ in 0..num_cells {
+            if offset + LEAF_CELL_OVERHEAD > self.page.len() {
+                return Err(StorageError::InvalidPage);
+            }
+            let val_len = u32::from_ne_bytes(
+                self.page[offset + LEAF_CELL_KEY_SIZE..offset + LEAF_CELL_OVERHEAD]
+                .try_into()
+                .unwrap(),
+            ) as usize;
+            offset = offset
+                .checked_add(LEAF_CELL_OVERHEAD + val_len)
+                .ok_or(StorageError::InvalidPage)?;
+            if offset > self.page.len() {
+                return Err(StorageError::InvalidPage);
+            }
+        }
+        Ok(offset - LEAF_NODE_HEADER_SIZE)
+    }
+
+    pub fn has_space_for(&self, val_len: usize) -> Result<bool, StorageError> {
+        let used = self.used_cell_bytes()?;
+        let needed = LEAF_CELL_OVERHEAD
+            .checked_add(val_len)
+            .ok_or(StorageError::InvalidPage)?;
+        Ok(LEAF_NODE_HEADER_SIZE + used + needed <= self.page.len())
+    }
+
+    pub fn key(&self, cell_num: usize) -> u32 {
+        self.cell_at(cell_num).expect("valid leaf cell").1
+    }
+
+    pub fn value_slice(&self, cell_num: usize) -> &[u8] {
+        self.cell_at(cell_num).expect("valid leaf cell").2
+    }
+
+    pub fn insert_var(&mut self, cell_num: usize, key: u32, value: &[u8]) -> Result<(), StorageError> {
+        let num_cells = self.num_cells() as usize;
+        if cell_num > num_cells || !self.has_space_for(value.len())? {
+            return Err(StorageError::InvalidPage);
+        }
+
+        let insert_offset = if cell_num == num_cells {
+            LEAF_NODE_HEADER_SIZE + self.used_cell_bytes()?
+        } else {
+            self.cell_at(cell_num)?.0
+        };
+
+        let end_of_cells = LEAF_NODE_HEADER_SIZE + self.used_cell_bytes()?;
+        let new_cell_size = LEAF_CELL_OVERHEAD + value.len();
+
+        if insert_offset < end_of_cells {
+            let shift_len = end_of_cells - insert_offset;
+            self.page
+                .copy_within(insert_offset..end_of_cells, insert_offset + new_cell_size);
+            let _ = shift_len;
+        }
+
+        let val_len_u32 = u32::try_from(value.len()).map_err(|_| StorageError::InvalidPage)?;
+        self.page[insert_offset..insert_offset + LEAF_CELL_KEY_SIZE]
+            .copy_from_slice(&key.to_ne_bytes());
+        self.page[insert_offset + LEAF_CELL_KEY_SIZE..insert_offset + LEAF_CELL_OVERHEAD]
+            .copy_from_slice(&val_len_u32.to_ne_bytes());
+        let val_start = insert_offset + LEAF_CELL_OVERHEAD;
+        self.page[val_start..val_start + value.len()].copy_from_slice(value);
+
+        self.set_num_cells((num_cells + 1) as u32);
+        Ok(())
     }
 
     pub fn next_leaf(&self) -> u32 {
@@ -290,9 +410,9 @@ impl<'a> LeafNode<'a> {
         u32::from_ne_bytes(bytes)
     }
 
-    pub fn key(&self, cell_num: usize) -> u32 {
-        Self::read_key(self.page, cell_num)
-    }
+    // pub fn key(&self, cell_num: usize) -> u32 {
+    //     Self::read_key(self.page, cell_num)
+    // }
 
     pub fn set_key(&mut self, cell_num: usize, key: u32) {
         let offset = Self::cell_offset(cell_num) + LEAF_NODE_KEY_OFFSET;
@@ -335,22 +455,24 @@ impl<'a> LeafNode<'a> {
     }
 
     pub fn insert(&mut self, cell_num: usize, key: u32, value: &[u8]) {
-        assert_eq!(value.len(), LEAF_NODE_VALUE_SIZE);
-        let num_cells = self.num_cells() as usize;
-        if num_cells >= LEAF_NODE_MAX_CELLS {
-            panic!("Need to implement splitting a leaf node.");
-        }
-
-        if cell_num < num_cells {
-            let src_start = Self::cell_offset(cell_num);
-            let src_end = Self::cell_offset(num_cells);
-            let dest_start = Self::cell_offset(cell_num + 1);
-            self.page.copy_within(src_start..src_end, dest_start);
-        }
-
-        self.set_num_cells((num_cells + 1) as u32);
-        self.set_key(cell_num, key);
-        self.value_mut(cell_num).copy_from_slice(value);
+        self.insert_var(cell_num, key, value)
+            .expect("failed to insert into leaf node");
+        // assert_eq!(value.len(), LEAF_NODE_VALUE_SIZE);
+        // let num_cells = self.num_cells() as usize;
+        // if num_cells >= LEAF_NODE_MAX_CELLS {
+        //     panic!("Need to implement splitting a leaf node.");
+        // }
+        //
+        // if cell_num < num_cells {
+        //     let src_start = Self::cell_offset(cell_num);
+        //     let src_end = Self::cell_offset(num_cells);
+        //     let dest_start = Self::cell_offset(cell_num + 1);
+        //     self.page.copy_within(src_start..src_end, dest_start);
+        // }
+        //
+        // self.set_num_cells((num_cells + 1) as u32);
+        // self.set_key(cell_num, key);
+        // self.value_mut(cell_num).copy_from_slice(value);
     }
 
     pub fn print_tree(&self) {
@@ -505,52 +627,64 @@ pub fn leaf_node_split_and_insert(
     key: u32,
     value: &[u8],
 ) -> Result<(), StorageError> {
-    let new_page_num = pager.get_unused_page_num()?;
+    let new_page_num = pager.allocate_page()?;
     pager.get_page(old_page_num)?;
     pager.get_page(new_page_num)?;
 
     let old_max = get_node_max_key(pager, old_page_num)?;
 
+    let mut entries: Vec<(u32, Vec<u8>)> = {
+        let page = pager.get_page(old_page_num)?;
+        let old_node = LeafNode::new(page.as_mut());
+        let existing_count = old_node.num_cells() as usize;
+        let mut list = Vec::with_capacity(existing_count + 1);
+        for i in 0..existing_count {
+            let (_off, k, v) = old_node.cell_at(i)?;
+            list.push((k, v.to_vec()));
+        }
+        list
+    };
+
+    let insert_idx = cell_num.min(entries.len());
+    entries.insert(insert_idx, (key, value.to_vec()));
+
+    let total_payload_bytes: usize = entries.iter().map(|(_, v)| v.len()).sum();
+    let half_bytes = total_payload_bytes / 2;
+
     let (old_page, new_page) = pager.get_two_pages_mut(old_page_num, new_page_num)?;
     let mut old_node = LeafNode::new(old_page.as_mut());
     let mut new_node = LeafNode::new(new_page.as_mut());
+
+    let old_parent = node_parent(old_node.page);
+    let old_next_leaf = old_node.next_leaf();
+
+    old_node.initialize();
     new_node.initialize();
 
-    set_node_parent(new_node.page, node_parent(old_node.page));
-    new_node.set_next_leaf(old_node.next_leaf());
+    set_node_parent(old_node.page, old_parent);
+    set_node_parent(new_node.page, old_parent);
+    new_node.set_next_leaf(old_next_leaf);
     old_node.set_next_leaf(new_page_num as u32);
 
-    for i in (0..=LEAF_NODE_MAX_CELLS).rev() {
-        let index_within_node = i % LEAF_NODE_LEFT_SPLIT_COUNT;
+    let mut bytes_in_left = 0usize;
+    let mut moved_to_right = false;
 
-        if i == cell_num {
-            let destination_node = if i >= LEAF_NODE_LEFT_SPLIT_COUNT {
-                &mut new_node
-            } else {
-                &mut old_node
-            };
-            destination_node.set_key(index_within_node, key);
-            destination_node
-                .value_mut(index_within_node)
-                .copy_from_slice(value);
+    for (k, v) in entries {
+        let should_go_right = moved_to_right
+            || (old_node.num_cells() > 0
+                && bytes_in_left >= half_bytes
+                && !old_node.has_space_for(v.len())?);
+
+        if !should_go_right && old_node.has_space_for(v.len())? {
+            let idx = old_node.num_cells() as usize;
+            old_node.insert_var(idx, k, &v)?;
+            bytes_in_left += v.len();
         } else {
-            let src_idx = if i > cell_num { i - 1 } else { i };
-            let mut cell_buf = [0u8; LEAF_NODE_CELL_SIZE];
-            cell_buf.copy_from_slice(old_node.cell_slice(src_idx));
-
-            let destination_node = if i >= LEAF_NODE_LEFT_SPLIT_COUNT {
-                &mut new_node
-            } else {
-                &mut old_node
-            };
-            destination_node
-                .cell_slice_mut(index_within_node)
-                .copy_from_slice(&cell_buf);
+            moved_to_right = true;
+            let idx = new_node.num_cells() as usize;
+            new_node.insert_var(idx, k, &v)?;
         }
     }
-
-    old_node.set_num_cells(LEAF_NODE_LEFT_SPLIT_COUNT as u32);
-    new_node.set_num_cells(LEAF_NODE_RIGHT_SPLIT_COUNT as u32);
 
     if is_node_root(old_node.page) {
         create_new_root(pager, root_page_num, new_page_num)?;
@@ -579,6 +713,7 @@ pub fn leaf_node_split_and_insert(
             internal_node_insert(pager, root_page_num, parent_page_num, new_page_num)?;
         }
     }
+
     Ok(())
 }
 
@@ -592,7 +727,7 @@ pub fn internal_node_split_and_insert(
     let old_max = get_node_max_key(pager, old_page_num)?;
     let child_max = get_node_max_key(pager, child_page_num)?;
 
-    let new_page_num = pager.get_unused_page_num()?;
+    let new_page_num = pager.allocate_page()?;
     {
         let new_page = pager.get_page(new_page_num)?;
         InternalNode::new(new_page.as_mut()).initialize();
@@ -764,7 +899,7 @@ fn create_new_root(
     root_page_num: usize,
     right_child_page_num: usize,
 ) -> Result<(), StorageError> {
-    let left_child_page_num = pager.get_unused_page_num()?;
+    let left_child_page_num = pager.allocate_page()?;
     pager.get_page(root_page_num)?;
     pager.get_page(left_child_page_num)?;
 
